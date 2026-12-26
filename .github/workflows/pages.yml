@@ -78,6 +78,12 @@ jobs:
           OUTDOOR_LIGHT_FW_VERSION: ${{ steps.version.outputs.version }}
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
+          # dependencies.lock stores dns_server (from the ESP-IDF examples) as a path relative to the local ESP-IDF;
+          # point it at this container's ESP-IDF, the registry versions stay pinned
+          DNS="$IDF_PATH/examples/protocols/http_server/captive_portal/components/dns_server"
+          [ -d "$DNS" ] || { echo "::error::dns_server not found in ESP-IDF"; exit 1; }
+          sed -i "s#^\(      path: \).*/captive_portal/components/dns_server\$#\1$DNS#" dependencies.lock
+          grep -q "path: $DNS\$" dependencies.lock || { echo "::error::dns_server path not rewritten"; exit 1; }
           idf.py build
           # the tracked sdkconfig is the configuration; a build that changes it means it was not committed
           git diff --quiet -- sdkconfig || echo "::warning::the build changed sdkconfig: commit the updated file"
