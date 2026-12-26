@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RX, SERVICE, TX, cachedLight, chooseGateway, chooseLight, chooseGatewayNamed, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, noteRssi, rememberLight, rssiOf, RSSI_FRESH_MS, waitForAdvertisement, watchAll, watchingWorks } from "../lib/ble.js";
+import { DROP_WAIT_MS, GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RELINK_WAIT_MS, RX, SERVICE, TX, bleReason, cachedLight, chooseGateway, chooseLight, chooseGatewayNamed, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, noteRssi, rememberLight, rssiOf, RSSI_FRESH_MS, waitForAdvertisement, watchAll, watchingWorks } from "../lib/ble.js";
 
 // Counts its registered listeners per event type, to see whether reconnects pile them up.
 class Target extends EventTarget {
@@ -335,12 +335,12 @@ test("ble: a gateway connect always starts on a fresh link and closes the old cl
   const stale = await connect(dev, { profile: "gateway" });
   let staleClosed = null;
   stale.onClose = (r) => { staleClosed = r; };
-  const pending = stale.gatewayRequest("gateway.route", { dev: "x" });
+  const pending = assert.rejects(stale.gatewayRequest("gateway.route", { dev: "x" }), { code: "disconnected" });
   const fresh = await connect(dev, { profile: "gateway" });
   assert.equal(dev.disconnects, 1, "the old link was ended");
   assert.equal(dev.connects, 2);
   assert.ok(staleClosed, "the old client is closed");
-  await assert.rejects(pending, { code: "disconnected" });
+  await pending;
   await nextTask(); // the late disconnect event of the old link
   assert.equal(fresh.closed, null, "the fresh client stays open");
   assert.equal(dev.gatt.connected, true);
@@ -409,4 +409,130 @@ test("ble: chooseGatewayNamed offers only the gateway with that name", async () 
   const d = await chooseGatewayNamed("Athena Gateway A07C", nav);
   assert.deepEqual(asked, { filters: [{ services: [GATEWAY_SERVICE], name: "Athena Gateway A07C" }] });
   assert.equal(cachedLight("named"), d);
+});
+
+// Windows: gatt.connect() resolves on a link that is going down; the service lookup then fails like this.
+const GONE = "GATT Server is disconnected. Cannot retrieve services. (Re)connect first with `device.gatt.connect`.";
+const goneError = () => new DOMException(GONE, "NetworkError");
+
+// A light whose first `fails` service lookups hit a link that just went down.
+class DyingLinkDevice extends FakeDevice {
+  constructor(id, fails) {
+    super(id);
+    const dev = this;
+    this.fails = fails;
+    this.connectedAt = [];
+    const connectOrig = this.gatt.connect.bind(this.gatt);
+    this.gatt.connect = function () {
+      dev.connectedAt.push(Date.now());
+      return connectOrig().then((server) => ({
+        getPrimaryService: async (uuid) => {
+          if (dev.fails > 0) {
+            dev.fails--;
+            dev.gatt.connected = false;
+            throw goneError();
+          }
+          return server.getPrimaryService(uuid);
+        },
+      }));
+    };
+  }
+}
+
+test("ble: a setup on a link that just went down is tried once more after RELINK_WAIT_MS", async () => {
+  const dev = new DyingLinkDevice("dying-once", 1);
+  const t0 = Date.now();
+  const c = await connect(dev);
+  assert.equal(dev.connects, 2, "one retry");
+  assert.ok(dev.connectedAt[1] - dev.connectedAt[0] >= RELINK_WAIT_MS - 20, "the retry waited");
+  assert.ok(Date.now() - t0 < RELINK_WAIT_MS + 500);
+  assert.equal(c.profile, "light");
+  assert.equal(dev.listeners.gattserverdisconnected, 1, "the failed try left no listener");
+  assert.equal(dev.tx.listeners.characteristicvaluechanged, 1);
+  c.disconnect();
+  assert.equal(dev.listeners.gattserverdisconnected, 0);
+});
+
+test("ble: a second dropped setup gives up with the browser's error (shown as a short reason)", async () => {
+  const dev = new DyingLinkDevice("dying-twice", 2);
+  const err = await connect(dev).then(() => null, (e) => e);
+  assert.ok(err instanceof DOMException && err.name === "NetworkError");
+  assert.equal(dev.connects, 2, "only one retry");
+  assert.equal(dev.listeners.gattserverdisconnected || 0, 0);
+  assert.equal(dev.tx.listeners.characteristicvaluechanged || 0, 0);
+  assert.equal(bleReason(err), "The connection dropped.");
+  assert.equal(bleReason(new DOMException("x", "NotFoundError")), "It did not answer.");
+  const own = Object.assign(new Error("Gateway busy"), { code: "busy" });
+  assert.equal(bleReason(own), null, "our own errors keep their text");
+
+  // a setup that fails on a live link (a missing service) is not retried
+  const none = new ServiceDevice("no-service", []);
+  await assert.rejects(connect(none), /no such service/);
+  assert.equal(none.connects, 1);
+
+  // no retry when the wait would not fit into the budget
+  const short = new DyingLinkDevice("dying-short", 1);
+  await assert.rejects(connect(short, { connectTimeoutMs: RELINK_WAIT_MS }), { name: "NetworkError" });
+  assert.equal(short.connects, 1);
+});
+
+test("ble: a newer connect or isCurrent() false during the retry wait cancels the older connect", async () => {
+  const dev = new DyingLinkDevice("dying-newer", 1);
+  const older = connect(dev).then(() => null, (e) => e);
+  await new Promise((r) => setTimeout(r, 50)); // in the retry wait
+  const newer = await connect(dev);
+  const err = await older;
+  assert.equal(err && err.code, "cancelled");
+  assert.equal(dev.connects, 2, "the older connect did not try again");
+  assert.equal(newer.closed, null, "the newer connection stays open");
+  assert.equal(dev.gatt.connected, true);
+  assert.equal(dev.listeners.gattserverdisconnected, 1);
+  newer.disconnect();
+
+  let current = true;
+  const left = new DyingLinkDevice("dying-left", 1);
+  const p = connect(left, { isCurrent: () => current }).then(() => null, (e) => e);
+  await new Promise((r) => setTimeout(r, 50));
+  current = false; // the user left the screen
+  assert.equal((await p).code, "cancelled");
+  assert.equal(left.connects, 1);
+  assert.equal(left.gatt.connected, false);
+});
+
+test("ble: after ending its old link a gateway connect waits for the disconnect event (at most DROP_WAIT_MS)", async () => {
+  // the event comes late (Windows): gatt.connect() only after it
+  const slow = new ServiceDevice("gateway-slow-drop", [GATEWAY_SERVICE]);
+  const first = await connect(slow, { profile: "gateway" });
+  let droppedAt = 0;
+  let connectedAt = 0;
+  const connectOrig = slow.gatt.connect.bind(slow.gatt);
+  slow.gatt.connect = () => { connectedAt = Date.now(); return connectOrig(); };
+  slow.gatt.disconnect = function () {
+    slow.disconnects++;
+    this.connected = false;
+    setTimeout(() => { droppedAt = Date.now(); slow.dispatchEvent(new Event("gattserverdisconnected")); }, 200);
+  };
+  const second = await connect(slow, { profile: "gateway" });
+  assert.ok(droppedAt > 0 && connectedAt >= droppedAt, "connect waited for the old link to go down");
+  assert.equal(first.closed !== null, true);
+  assert.equal(second.closed, null, "the old link's event does not end the new one");
+  assert.equal(slow.listeners.gattserverdisconnected, 1, "the wait left no listener");
+  second.disconnect();
+
+  // the event never comes: connect goes on after DROP_WAIT_MS
+  const mute = new ServiceDevice("gateway-no-event", [GATEWAY_SERVICE]);
+  await connect(mute, { profile: "gateway" });
+  mute.gatt.disconnect = function () { mute.disconnects++; this.connected = false; };
+  const t0 = Date.now();
+  const c = await connect(mute, { profile: "gateway" });
+  const waited = Date.now() - t0;
+  assert.ok(waited >= DROP_WAIT_MS - 20 && waited < DROP_WAIT_MS + 500, "waited about DROP_WAIT_MS: " + waited);
+  assert.equal(c.closed, null);
+  assert.equal(mute.listeners.gattserverdisconnected, 1);
+
+  // no live link: no wait
+  const idle = new ServiceDevice("gateway-idle", [GATEWAY_SERVICE]);
+  const t1 = Date.now();
+  await connect(idle, { profile: "gateway" });
+  assert.ok(Date.now() - t1 < 100);
 });

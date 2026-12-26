@@ -1,7 +1,7 @@
 // App shell: views, pairing flow and the light screen. Bluetooth details live in lib/ble.js,
 // the protocol in lib/client.js, the controls in ui.js (window.OLUI).
 
-import { bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, rssiOf, waitForAdvertisement, watchAll, watchingWorks } from "./lib/ble.js";
+import { bleReason, bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, rssiOf, waitForAdvertisement, watchAll, watchingWorks } from "./lib/ble.js";
 import { GATEWAY_SETTINGS, gatewayRequester } from "./lib/gateway.js";
 import { PAIR_TIMEOUT_MS, PairingRun } from "./lib/pairing.js";
 import { layout } from "./lib/patterns.js";
@@ -690,7 +690,7 @@ async function openLight(light) {
   }
   if (!r.client) {
     // the chooser needs a fresh tap; with gateways it offers lights and gateways
-    const why = r.error ? " " + errText(r.error) : "";
+    const why = r.error ? " " + (bleReason(r.error) || errText(r.error)) : "";
     const pick = gateways.length ? "pick it or a gateway from the list." : "pick it from the list.";
     busy("Could not find " + light.name + " yet." + why + " Tap the button and " + pick, () => chooseAndOpen(light, gateways.length > 0));
     return;

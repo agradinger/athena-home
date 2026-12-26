@@ -168,6 +168,52 @@ const newestConnect = new WeakMap();
 const liveClient = new WeakMap();
 
 export const CONNECT_TIMEOUT_MS = 20000;
+// Windows: gatt.connect() may resolve on a link that is still going down (after our own disconnect, or a stale one);
+// the service lookup then fails with "GATT Server is disconnected". Wait this long, then try once more.
+export const RELINK_WAIT_MS = 1000;
+// After our own gatt.disconnect() of a live link: wait for its gattserverdisconnected at most this long.
+export const DROP_WAIT_MS = 1000;
+
+const cancelledError = () => Object.assign(new Error("cancelled"), { code: "cancelled" });
+
+// A short reason for a Web Bluetooth error (a DOMException), or null for any other error: the raw texts
+// ("GATT Server is disconnected. Cannot retrieve services. ...") mean nothing to a user.
+const BLE_REASONS = {
+  InvalidStateError: "The connection dropped.",
+  NotSupportedError: "This browser cannot do that.",
+  SecurityError: "Bluetooth is not allowed here.",
+  NotAllowedError: "Bluetooth is not allowed here.",
+  AbortError: "The connection was stopped.",
+  TimeoutError: "It did not answer.",
+};
+export function bleReason(e) {
+  if (!e || typeof DOMException === "undefined" || !(e instanceof DOMException)) return null;
+  if (e.name === "NetworkError") {
+    return /disconnect/i.test(e.message || "") ? "The connection dropped." : "It did not answer.";
+  }
+  return BLE_REASONS[e.name] || "It did not answer.";
+}
+
+// The link went down under the setup (not our timeout or a missing service).
+function linkDropped(device, e) {
+  return !device.gatt.connected || (!!e && e.name === "NetworkError" && /disconnect/i.test(e.message || ""));
+}
+
+// Resolves on the device's next gattserverdisconnected, or after ms; never leaves its listener behind.
+function waitForDrop(device, ms) {
+  return new Promise((resolve) => {
+    let t = null;
+    const done = () => {
+      clearTimeout(t);
+      device.removeEventListener("gattserverdisconnected", done);
+      resolve();
+    };
+    t = setTimeout(done, ms);
+    device.addEventListener("gattserverdisconnected", done);
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The primary service of the profile; "auto" takes the light's service, else the gateway's.
 async function serviceFor(server, profile) {
@@ -181,26 +227,53 @@ async function serviceFor(server, profile) {
 
 // Connects and returns a Client wired to the RX/TX characteristics; client.profile tells the kind.
 // opts.profile: "light" (default), "gateway" or "auto" (after chooseLightOrGateway()).
-// opts.connectTimeoutMs limits gatt.connect() (default CONNECT_TIMEOUT_MS); opts also goes to the Client.
+// opts.connectTimeoutMs limits the whole connect, a retry included (default CONNECT_TIMEOUT_MS); opts.isCurrent()
+// (optional) false stops it with code "cancelled", as a newer connect() on the same device does; opts also goes to
+// the Client. A setup that fails because the link went down is tried once more after RELINK_WAIT_MS.
 export async function connect(device, opts = {}) {
   const profile = opts.profile || "light";
   if (profile !== "auto" && !PROFILES[profile]) throw new TypeError("unknown profile " + profile);
   const token = {};
   newestConnect.set(device, token);
   const newest = () => newestConnect.get(device) === token;
+  const current = () => newest() && (!opts.isCurrent || opts.isCurrent());
+  const budget = opts.connectTimeoutMs || CONNECT_TIMEOUT_MS;
+  const deadline = Date.now() + budget;
   if (profile === "gateway" || profile === "auto") {
     // A gateway keeps its route per Bluetooth connection, and gatt.connect() on a connected device hands out the same
     // link: a stale flow's route and replies would land in this one. So a gateway always starts on a fresh link: the
-    // old client closes, the old link ends (this connect is the newest now, so it may end it).
+    // old client closes, the old link ends (this connect is the newest now, so it may end it), and the next
+    // gatt.connect() waits until that link is really down (Windows would hand out the dying one).
     const old = liveClient.get(device);
     if (old) old.disconnect();
-    if (device.gatt.connected) device.gatt.disconnect();
+    if (device.gatt.connected) {
+      const dropped = waitForDrop(device, DROP_WAIT_MS);
+      device.gatt.disconnect();
+      await dropped;
+      if (!current()) throw cancelledError();
+    }
   }
+  const noAnswer =
+    profile === "auto" ? "The device did not answer. Is it switched on and nearby?" : PROFILES[profile].noAnswer;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await connectOnce(device, opts, profile, newest, Math.max(1, deadline - Date.now()), noAnswer);
+    } catch (e) {
+      const again = attempt === 1 && e && e.setupFailed && e.dropped && current() &&
+        deadline - Date.now() > RELINK_WAIT_MS;
+      if (!again) throw e && e.setupFailed ? e.cause : e;
+      await sleep(RELINK_WAIT_MS);
+      if (!current()) throw cancelledError();
+    }
+  }
+}
+
+// One gatt.connect() and the service setup. A failed setup comes back as {setupFailed, dropped, cause}; dropped
+// tells whether the link was already down when it failed (checked before this setup ends the link itself).
+async function connectOnce(device, opts, profile, newest, timeoutMs, noAnswer) {
   let server;
   try {
-    const noAnswer =
-      profile === "auto" ? "The device did not answer. Is it switched on and nearby?" : PROFILES[profile].noAnswer;
-    server = await withTimeout(device.gatt.connect(), opts.connectTimeoutMs || CONNECT_TIMEOUT_MS, noAnswer);
+    server = await withTimeout(device.gatt.connect(), timeoutMs, noAnswer);
   } catch (e) {
     // also when not connected: per the Web Bluetooth spec, disconnect() aborts a connect() still pending,
     // which could otherwise connect later in the background (not verified in Chrome)
@@ -251,9 +324,10 @@ export async function connect(device, opts = {}) {
     };
     return c;
   } catch (e) {
+    const dropped = linkDropped(device, e);
     unwire();
     if (client) client.close("Connection failed");
     if (newest() && device.gatt.connected) device.gatt.disconnect();
-    throw e;
+    throw { setupFailed: true, dropped, cause: e };
   }
 }
