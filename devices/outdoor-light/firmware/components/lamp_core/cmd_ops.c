@@ -32,6 +32,12 @@ static const cmd_op_t s_ops[] = {
     { "diag.get", CMD_ROLE_ADMIN, true },
     { "diag.log", CMD_ROLE_ADMIN, true },
     { "reset.accounts", CMD_ROLE_ADMIN, true },
+    { "fw.status", CMD_ROLE_ADMIN, true },
+    { "fw.fetch", CMD_ROLE_ADMIN, true },
+    { "fw.begin", CMD_ROLE_ADMIN, true },
+    { "fw.chunk", CMD_ROLE_ADMIN, true },
+    { "fw.end", CMD_ROLE_ADMIN, true },
+    { "fw.cancel", CMD_ROLE_ADMIN, true },
 };
 
 size_t cmd_op_count(void)

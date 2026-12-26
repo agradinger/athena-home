@@ -123,4 +123,13 @@ menu "Outdoor Light"
             only works close to the light. -100 turns the check off. Every measured value is logged on
             pair.start and pair.confirm, for tuning.
 
+    config OUTDOOR_LIGHT_FW_URL
+        string "Firmware update address (app updates over Wi-Fi)"
+        default "https://agradinger.github.io/smarthome/fw/"
+        help
+            Base address of the published firmware (GitHub Pages, fw/ of the app). fw.fetch downloads
+            <base>outdoor-light.json (the signed manifest) and <base>OutdoorLight-r<seq>.bin from here; the address
+            never comes from a request. Must start with https:// and end with /. The server certificate is checked
+            against the ESP-IDF certificate bundle; the image is checked against the signature (main/fw_key.c).
+
 endmenu

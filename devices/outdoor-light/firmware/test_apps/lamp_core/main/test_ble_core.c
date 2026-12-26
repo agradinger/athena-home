@@ -516,7 +516,8 @@ TEST_CASE("ops: plain, sealed, roles, unknown", "[ble]")
                             "wifi.forget",    "auth.set_admin",    "device.get",    "name.set",
                             "auth.user_get",  "auth.set_user",     "auth.clear_user", "phones.get",
                             "phones.forget_all", "matrix.test",    "diag.get",      "diag.log",
-                            "reset.accounts", "auth.drop" };
+                            "reset.accounts", "auth.drop",     "fw.status",     "fw.fetch",
+                            "fw.begin",       "fw.chunk",      "fw.end",        "fw.cancel" };
     for (size_t i = 0; i < sizeof(admin) / sizeof(admin[0]); i++) {
         TEST_ASSERT_EQUAL(CMD_OP_AUTH_REQUIRED, cmd_op_check(admin[i], false, CMD_ROLE_NONE, NULL));
         TEST_ASSERT_EQUAL(CMD_OP_AUTH_REQUIRED, cmd_op_check(admin[i], false, CMD_ROLE_ADMIN, NULL));
@@ -540,7 +541,7 @@ TEST_CASE("ops: plain, sealed, roles, unknown", "[ble]")
     TEST_ASSERT_EQUAL_STRING("forbidden", cmd_op_error(CMD_OP_FORBIDDEN));
     TEST_ASSERT_NULL(cmd_op_error(CMD_OP_OK));
 
-    TEST_ASSERT_EQUAL_UINT32(29, cmd_op_count());
+    TEST_ASSERT_EQUAL_UINT32(35, cmd_op_count());
     /* every op of the table is in exactly one of the lists above */
     TEST_ASSERT_EQUAL_UINT32(sizeof(plain) / sizeof(plain[0]) + sizeof(user) / sizeof(user[0]) +
                                  sizeof(admin) / sizeof(admin[0]),

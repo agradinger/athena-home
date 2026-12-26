@@ -36,11 +36,29 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
 - **Settings** below the controls come from the light as well (`settings_schema.json`, drawn by
   `OLUI.renderSettings`). Admin phones: Wi-Fi (status, Search, Connect, Forget Wi-Fi), Name (Rename),
   Phones (status, Open pairing, Forget all phones, Sign out as admin), Admin password, User password (set, remove), Matrix
-  test, Diagnostics (Show diagnostics, Show log) and Reset (Reset accounts & settings). User phones:
-  Become admin. **Sign out as admin** asks first ("Sign out as admin on this phone? You can become admin again with
-  the admin password."), then the phone is stored as a user phone, the light screen reads "User · …" and the
-  settings show only Become admin. Everything except the firmware update works in the app; the update stays on the
-  light's web page. Shown only if the light lists `settings.schema` in `hello.ops`.
+  test, Diagnostics (Show diagnostics, Show log), **Firmware** (drawn by the app, see below) and Reset (Reset
+  accounts & settings). User phones: Become admin. **Sign out as admin** asks first ("Sign out as admin on this
+  phone? You can become admin again with the admin password."), then the phone is stored as a user phone, the light
+  screen reads "User · …" and the settings show only Become admin. Everything works in the app, the firmware update
+  too (the light's web page keeps its own upload). Shown only if the light lists `settings.schema` in `hello.ops`.
+- **Firmware** (admin phones only, lights that list `fw.status` in `hello.ops`; a card of the app itself, between
+  Diagnostics and Reset, not part of `settings_schema.json`): the light's version (with "not confirmed yet" while the
+  light still checks a new image), and against the published manifest `fw/outdoor-light.json` (fetched with
+  `cache: "no-store"`) "Update rN available", "Up to date" (equal or older) or "Could not check for updates". **Install** asks
+  `wifi.get`: with Wi-Fi the light downloads the update itself (`fw.fetch`), the card shows its progress (settings
+  event `fw`), then the app waits for the restart and connects again; if the download fails or is cancelled, a drop
+  of the connection goes home as usual. Without Wi-Fi, or if the download fails, and only on a direct connection,
+  the card asks first: "The light has no Wi-Fi. Updating over Bluetooth takes about N minutes; keep the phone next
+  to the light and the light plugged in." with **Update over Bluetooth** and **Cancel** (Cancel changes nothing). If
+  `wifi.get` fails, the card says the Wi-Fi status could not be read (directly it still offers Bluetooth, through a
+  gateway nothing). **Update over Bluetooth** reads the manifest again (`no-store`; not newer or unreadable: nothing
+  is sent), then the app downloads the image and sends it piece by piece (`fw.begin`, `fw.chunk`,
+  `fw.end`) with a progress screen and **Cancel** (`fw.cancel`); after a dropped connection it connects again once
+  and continues from the light's offset. Through a gateway there is no Bluetooth offer ("Connect next to the light
+  to update over Bluetooth"). Nothing installs without Install. User phones see nothing of it.
+- **Home tile hint:** an admin phone's tile reads "· Update available" when the manifest is newer than the light's
+  last known version (from the light's last `hello`, stored with the light, or from a fresh `gateway.lan` answer).
+  The manifest is fetched at most every 30 minutes; no light is connected just for this.
 - **Gateways** ([BLE gateway](../devices/gateway/README.md)): where Bluetooth does not reach a paired light, the
   app reaches it through a gateway over the home Wi-Fi. To set one up: flash the gateway once over USB and plug it
   in; home → **Add a gateway**; set its Wi-Fi in its card (it opens by itself while the gateway has none); the light
@@ -110,16 +128,25 @@ chooser: the browser forgot its Bluetooth permissions.
 | `lib/patterns.js`                   | Comparison pictures                                                        |
 | `lib/route.js`                      | Direct or via a gateway by signal: `gateway.hello`, `gateway.route`, page-session memory; the home list (`homeList`) |
 | `lib/gateway.js`                    | Gateway card: settings description, status text, Wi-Fi `box` (ECDH, HKDF, AES-GCM via Web Crypto), polling |
-| `lib/store.js`                      | IndexedDB `lights` (key stored as a non-extractable CryptoKey); `gateways` `{id, ble_id, name}` by `id` (DB_VERSION 3; rows from version 2 become `id: "legacy:" + ble_id` and are merged at the gateway's first `gateway.hello`) |
-| `test/`                             | Node tests, test vectors (`vectors/pair-v1.json`, `vectors/gw-wifi-v1.json`) and their generators |
+| `lib/store.js`                      | IndexedDB `lights` (key stored as a non-extractable CryptoKey; `fw` and `fw_app` from the light's last `hello`); `gateways` `{id, ble_id, name}` by `id` (DB_VERSION 3; rows from version 2 become `id: "legacy:" + ble_id` and are merged at the gateway's first `gateway.hello`) |
+| `lib/update.js`                     | Firmware update: manifest, version comparison, path choice (Wi-Fi or Bluetooth), the piece loop with progress, Cancel and one resume, the home tile hint |
+| `test/`                             | Node tests, test vectors (`vectors/pair-v1.json`, `vectors/gw-wifi-v1.json`, `vectors/fw-sign-v1.json`) and their generators |
 
 No dependencies, no build step.
 
 ## Publishing
 
 The workflow `.github/workflows/pages.yml` tests and publishes the app on every push to `main`
-that touches `app/`. **One-time manual step:** in the repository, *Settings → Pages → Source:
+that touches `app/`, the firmware inputs (see the [firmware README](../devices/outdoor-light/firmware/README.md#build))
+or `shared/components/`. **One-time manual step:** in the repository, *Settings → Pages → Source:
 GitHub Actions*. Each deploy stamps `sw.js` with the commit, so open apps show "Update available".
+
+The same deploy publishes the light's firmware under `fw/` (not precached by `sw.js`): the job `firmware` builds it
+in `espressif/idf:v6.0.1` with the version `r<seq>-<sha7>`, the job `sign` signs it with the repository secret
+`FW_SIGNING_KEY` (written to a temporary file without echo, deleted right after) using
+`devices/outdoor-light/firmware/tools/fw_manifest.py` and checks the result against the public key in
+`main/fw_key.c`; then `fw/outdoor-light.json` (manifest) and `fw/OutdoorLight-rN.bin` (image) go into the site. A
+missing secret or a failed check fails the run.
 
 ## Local testing
 
@@ -135,6 +162,9 @@ cache: while editing, tick *DevTools → Application → Service workers → Upd
 Test vectors: `node app/test/gen-vectors.mjs --write` regenerates `test/vectors/pair-v1.json`
 from fixed inputs with `node:crypto` (independent of `lib/`). The firmware tests use the same file.
 `node app/test/gen-gw-vectors.mjs --write` does the same for the gateway's Wi-Fi box (`test/vectors/gw-wifi-v1.json`).
+`node app/test/gen-fw-vectors.mjs --write` writes `test/vectors/fw-sign-v1.json`: version strings, a signed manifest
+with a **TEST key** (never used for real firmware) and a tampered signature and message; ECDSA picks a random `k`,
+so every run writes a different, equally valid signature.
 
 ## Protocol overview
 
@@ -188,11 +218,22 @@ request except `hello` is sealed.
 | `diag.get`                                     | admin        | → `{text}`: several lines (firmware, uptime, last restart, Wi-Fi, memory, NVS, Bluetooth)                                              |
 | `diag.log`                                     | admin        | → `{text}`: the end of the RAM log (about 3 KB, from a line start, control characters except newlines replaced, valid UTF-8)           |
 | `reset.accounts`                               | admin        | → `{message, restart:true, forget:true}`; erases passwords, phones, name, certificate and the saved light (Wi-Fi stays), then restarts |
+| `fw.status`                                    | admin        | → `{version, seq, unconfirmed, state, progress, error?}`; `state` `idle`, `download` (over Wi-Fi), `receive` (over Bluetooth), `verify`, `done` (restarts in about 2 s) or `failed` (with `error{code, message}`: `download_failed`, `bad_signature`, `no_verify` (cannot check signatures), `not_newer`, `bad_request`, `timeout` after 2 min without a piece, or `internal`); `progress` 0–100 |
+| `fw.fetch`                                     | admin        | `{seq}` → `{message}` at once; the light downloads the signed manifest and image over its own Wi-Fi, checks them and restarts; progress as `fw` events. `no_wifi` without a Wi-Fi connection or before HTTPS runs, `not_newer` if `seq` is not above its own |
+| `fw.begin`                                     | admin, direct Bluetooth | `{manifest}` (the published manifest object) → `{chunk, offset}`; `chunk` is 2880. The same manifest again from the same phone answers the light's current offset (resume). `bad_signature`, `no_verify`, `not_newer`, `bad_request` (fields, project, size); `ble_only` over a gateway |
+| `fw.chunk`                                     | admin, direct Bluetooth | `{off, data}` → `{offset}`; `off` must be the light's offset (`bad_offset` otherwise), `data` 1–`chunk` bytes (base64url); `ble_only` over a gateway |
+| `fw.end`                                       | admin, direct Bluetooth | → `{message, restart:true}` once every byte is there (`bad_offset` before) and the written image matches the signed SHA-256 (`bad_signature` otherwise, the boot partition stays); then restarts. `ble_only` over a gateway |
+| `fw.cancel`                                    | admin        | → `{message}`; aborts a running transfer or download, nothing changes; a download stops after the piece in flight (up to 15 s) |
 
 Every op except `hello`, `session.start` and `pair.*` (without `pair.open`) is sealed; all ops added
 for the settings are admin only. `wifi.set`, `wifi.forget`, `name.set` and `reset.accounts` answer
-`busy` while a new firmware is not yet confirmed (nothing may restart it before HTTPS confirmed it).
-While a restart is pending (after `name.set` or `reset.accounts`) every request answers `busy`.
+`busy` while a new firmware is not yet confirmed (nothing may restart it before it is confirmed) and while an
+update runs (from the app or the web page). `fw.fetch` and `fw.begin` answer `busy` while a new firmware is not yet
+confirmed, while a restart is pending and while another update runs; a transfer belongs to the phone that began it
+(another phone gets `busy`) and ends after 2 minutes without a piece. The firmware update is checked only by the op
+table's roles (admin).
+While a restart is pending (after `name.set`, `reset.accounts`, `fw.end` or a finished `fw.fetch`) every request answers
+`busy`.
 `auth.set_user` and `auth.clear_user` answer `no_admin` ("Set the admin password first") without an
 admin password. `auth.drop` answers `last_admin` ("Set an admin password first, so you can become admin again.")
 when no admin password is set and this phone is the only admin phone. The log tail over Bluetooth is cut so the whole sealed answer fits into 4096 bytes;
@@ -208,12 +249,14 @@ gateway itself carry `source: "gateway"` in the app and have their own wording (
 is already routed; `timeout`: the gateway did not answer). Between gateway and light each message travels over TCP (port 4280, TXT `olp` of
 the light's mDNS service) as `[len u16 BE][message]`, len 1–4096. Over a gateway the light's `hello` has no `mtu`
 (the client keeps the gateway's packet size from `gateway.hello`), and `pair.start`, `pair.nonce`, `pair.confirm`
-and `pair.cancel` answer `ble_only` ("Pairing works only over Bluetooth, next to the light"); `pair.open`,
-`auth.elevate` and every sealed op work as over Bluetooth.
+and `pair.cancel` answer `ble_only` ("Pairing works only over Bluetooth, next to the light"), as do `fw.begin`,
+`fw.chunk` and `fw.end` ("Updating over Bluetooth works only next to the light"); `pair.open`, `auth.elevate` and
+every other sealed op work as over Bluetooth.
 
 The event `{"ev":"settings","ids":[...]}` tells the app to read the info items with these ids again.
 Ids: `wifi` (Wi-Fi connected, lost, test result, forgotten), `phones` (pairing opened, a phone paired,
-a phone became admin, all phones forgotten) and `user_pw` (user password set or removed). The light's
+a phone became admin, all phones forgotten), `user_pw` (user password set or removed) and `fw` (an update's state
+changed or its progress moved by 10 %: read `fw.status`). The light's
 web page gets the same ids as a Server-Sent Event `event: settings` with `data: {"ids":[...]}`.
 
 **Settings description** (`settings_schema.json`, under 3.5 KB, so the `settings.schema` answer fits into

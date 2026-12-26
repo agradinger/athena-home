@@ -21,6 +21,7 @@
 #include "auth.h"
 #include "ble.h"
 #include "cmd.h"
+#include "fw.h"
 #include "hub.h"
 #include "lamp_name.h"
 #include "light.h"
@@ -685,6 +686,8 @@ static esp_err_t ota_reject(httpd_req_t *req, const char *status, const char *me
     return ESP_FAIL;
 }
 
+static esp_err_t ota_receive(httpd_req_t *req);
+
 static esp_err_t ota_post(httpd_req_t *req)
 {
     if (!web_host_allowed(req)) {
@@ -707,6 +710,20 @@ static esp_err_t ota_post(httpd_req_t *req)
     if (s_ota_done) {
         return ota_reject(req, WEB_HTTP_409, "Update already installed, the light is restarting");
     }
+    /* one update at a time: an update from the app (fw.c) holds the same lock */
+    if (!fw_claim(FW_BY_WEB)) {
+        return ota_reject(req, WEB_HTTP_409, "Another update is running");
+    }
+    const esp_err_t ret = ota_receive(req);
+    if (!s_ota_done) {
+        fw_release(FW_BY_WEB); /* kept after a success: nothing else starts before the restart */
+    }
+    return ret;
+}
+
+/* The upload itself, unchanged; ota_post() holds the update lock. */
+static esp_err_t ota_receive(httpd_req_t *req)
+{
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (part == NULL) {
         return ota_reject(req, HTTPD_500, "Update not possible: no space reserved for the new firmware");

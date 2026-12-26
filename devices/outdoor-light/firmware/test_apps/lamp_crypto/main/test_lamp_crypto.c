@@ -1,6 +1,7 @@
 /*
- * Device tests for lamp_crypto: PBKDF2, certificate, and OLP1 (ECDH, HKDF, HMAC, AES-GCM) against
- * app/test/vectors/pair-v1.json. Only public data is logged (lengths, times, pass/fail), never keys.
+ * Device tests for lamp_crypto: PBKDF2, certificate, OLP1 (ECDH, HKDF, HMAC, AES-GCM) against
+ * app/test/vectors/pair-v1.json, and streaming SHA-256 and ECDSA P-256 verify against app/test/vectors/fw-sign-v1.json.
+ * Only public data is logged (lengths, times, pass/fail), never keys.
  *
  * BUILD ONLY: never flash this app onto the installed light. Its partition table differs from the firmware's
  * and flashing it can damage the light's NVS (Wi-Fi, passwords, phones). Use a spare XIAO ESP32-S3 if it has to run.
@@ -12,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "lamp_crypto.h"
+#include "lamp_fw.h"
 #include "lamp_pair.h"
 #include "lamp_pair_kdf.h"
 #include "psa/crypto.h"
@@ -406,6 +408,103 @@ TEST_CASE("OLP1: tampered ciphertext, header or tag and a wrong key are rejected
     TEST_ASSERT_EQUAL(ESP_OK, crypto_gcm_seal(key, nonce, NULL, 0, (const uint8_t *)"abcd", 4, ct, sizeof(ct)));
     ct[sizeof(ct) - 1] ^= 0x80;
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, crypto_gcm_open(key, nonce, NULL, 0, ct, sizeof(ct), out, sizeof(out)));
+}
+
+/* ---------------------------------------------------------------- firmware signature (app/test/vectors/fw-sign-v1.json) */
+
+/* TEST KEY of the vectors: never used for real firmware (the light trusts only main/fw_key.c). */
+#define V_FW_PUB                                                                                                  \
+    "0422391bb42714b47b6fdaf6f82d63cad9a09b240a0d184e36439e24df911f9f4c345f351a74c78ed46e7767257b24bca8e43031a5733" \
+    "2d0c95a368ed4f8a73acc"
+#define V_FW_IMAGE "Outdoor Light test image for the firmware signature vectors. Not a firmware.\n"
+#define V_FW_IMAGE_SHA "2d4067cb0e5bf83c17d8f3ed668fc85fa355489c57151732b947a62c5954353e"
+#define V_FW_MSG "OLFW1\nOutdoorLight\n12\nr12-0a1b2c3\n77\n" V_FW_IMAGE_SHA "\n"
+#define V_FW_MSG_SHA "6cf7373ba76114a230b8bff43f4124f73799b43bbcd6f76b2a4da85ecb95f764"
+#define V_FW_SIG                                                                                                  \
+    "2d7d3b86d5a1f8b31f416bb3894e33e430c2411ace4411b7bfd5239e28ad41b32c6fbf7e33c998dcd3aad320c4335e062127060e88f1" \
+    "9e69c151c27db07ccabc"
+#define V_FW_SIG_BAD                                                                                              \
+    "2d7d3b86d5a1f8b31f416bb3894e33e430c2411ace4411b7bfd5239e28ad41b32c6fbf7e33c998dcd2aad320c4335e062127060e88f1" \
+    "9e69c151c27db07ccabc"
+#define V_FW_MSG13_SHA "01f1700903827b52861a80a839b574efd3ed0fce8041b2ad1a0e630dc9a1043f"
+
+TEST_CASE("SHA-256 streaming equals one-shot, in any pieces", "[fw]")
+{
+    const uint8_t *img = (const uint8_t *)V_FW_IMAGE;
+    const size_t len = strlen(V_FW_IMAGE);
+    TEST_ASSERT_EQUAL_UINT32(77, len);
+    uint8_t one[32];
+    TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256(img, len, one));
+    expect_hex(V_FW_IMAGE_SHA, one, 32);
+    const size_t pieces[] = { 1, 3, 64, 77 };
+    for (size_t i = 0; i < sizeof(pieces) / sizeof(pieces[0]); i++) {
+        crypto_sha256_t h;
+        TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256_begin(&h));
+        for (size_t o = 0; o < len; o += pieces[i]) {
+            TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256_update(&h, img + o, len - o < pieces[i] ? len - o : pieces[i]));
+        }
+        TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256_update(&h, NULL, 0));
+        uint8_t got[32];
+        TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256_finish(&h, got));
+        TEST_ASSERT_NULL(h.op);
+        TEST_ASSERT_EQUAL_HEX8_ARRAY(one, got, 32);
+    }
+    crypto_sha256_t h;
+    TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256_begin(&h));
+    crypto_sha256_abort(&h);
+    TEST_ASSERT_NULL(h.op);
+    crypto_sha256_abort(&h); /* twice is fine */
+    uint8_t got[32];
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_sha256_update(&h, "x", 1));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_sha256_finish(&h, got));
+}
+
+TEST_CASE("ECDSA P-256 verify: the vectors' valid manifest, a tampered signature and message", "[fw]")
+{
+    uint8_t pub[CRYPTO_P256_PUB_LEN];
+    uint8_t sig[CRYPTO_ECDSA_SIG_LEN];
+    uint8_t hash[32];
+    hx(V_FW_PUB, pub, sizeof(pub));
+    hx(V_FW_SIG, sig, sizeof(sig));
+
+    /* the message as the firmware builds it from the manifest fields */
+    const fw_manifest_in_t in = {
+        .has_fw = true, .fw = 1, .project = "OutdoorLight", .has_seq = true, .seq = 12, .version = "r12-0a1b2c3",
+        .has_size = true, .size = 77, .sha256 = V_FW_IMAGE_SHA,
+        .sig = "LX07htWh-LMfQWuziU4z5DDCQRrORBG3v9UjniitQbMsb79-M8mY3NOq0yDEM14GIScGDojxnmnBUcJ9sHzKvA",
+    };
+    fw_manifest_t m;
+    TEST_ASSERT_EQUAL(FW_OK, fw_manifest_parse(&in, &m));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(sig, m.sig, sizeof(sig));
+    char msg[FW_SIGNED_MSG_MAX];
+    const size_t n = fw_signed_message(&m, msg, sizeof(msg));
+    TEST_ASSERT_EQUAL_STRING(V_FW_MSG, msg);
+    TEST_ASSERT_EQUAL(ESP_OK, crypto_sha256(msg, n, hash));
+    expect_hex(V_FW_MSG_SHA, hash, 32);
+
+    TEST_ASSERT_EQUAL(ESP_OK, crypto_ecdsa_p256_verify(pub, hash, sig));
+    uint8_t bad[CRYPTO_ECDSA_SIG_LEN];
+    hx(V_FW_SIG_BAD, bad, sizeof(bad));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, crypto_ecdsa_p256_verify(pub, hash, bad));
+    uint8_t hash13[32];
+    hx(V_FW_MSG13_SHA, hash13, sizeof(hash13));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, crypto_ecdsa_p256_verify(pub, hash13, sig));
+    hash[0] ^= 0x01;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_RESPONSE, crypto_ecdsa_p256_verify(pub, hash, sig));
+    hash[0] ^= 0x01;
+    memset(bad, 0, sizeof(bad)); /* r = s = 0 is never valid */
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, crypto_ecdsa_p256_verify(pub, hash, bad));
+
+    /* a key that is not on the curve, a compressed prefix, NULL */
+    uint8_t off_curve[CRYPTO_P256_PUB_LEN];
+    memcpy(off_curve, pub, sizeof(off_curve));
+    off_curve[64] ^= 0x01;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_ecdsa_p256_verify(off_curve, hash, sig));
+    off_curve[0] = 0x02;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_ecdsa_p256_verify(off_curve, hash, sig));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_ecdsa_p256_verify(NULL, hash, sig));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_ecdsa_p256_verify(pub, NULL, sig));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, crypto_ecdsa_p256_verify(pub, hash, NULL));
 }
 
 void app_main(void)

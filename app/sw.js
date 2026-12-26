@@ -23,6 +23,7 @@ const FILES = [
   "./lib/gateway.js",
   "./lib/route.js",
   "./lib/store.js",
+  "./lib/update.js",
 ];
 
 self.addEventListener("install", (event) => {

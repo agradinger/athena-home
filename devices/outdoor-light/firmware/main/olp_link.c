@@ -848,6 +848,7 @@ static void handle_request(req_t *r, cJSON *req)
     ops_ctx_t ctx = {
         .transport = r->link == OLP_LINK_LAN ? OPS_VIA_LAN : OPS_VIA_BLE,
         .role = r->sess != NULL ? r->sess->role : CMD_ROLE_NONE,
+        .phone_id = r->sess != NULL ? r->sess->phone_id : NULL,
     };
     cJSON *data = NULL;
     ops_error_t e;

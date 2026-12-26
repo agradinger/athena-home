@@ -1,5 +1,6 @@
 #include "lamp_crypto.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -40,6 +41,59 @@ esp_err_t crypto_sha256(const void *data, size_t len, uint8_t out[CRYPTO_SHA256_
     const psa_status_t st =
         psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)data, len, out, CRYPTO_SHA256_LEN, &out_len);
     return st == PSA_SUCCESS && out_len == CRYPTO_SHA256_LEN ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t crypto_sha256_begin(crypto_sha256_t *h)
+{
+    if (h == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    h->op = NULL;
+    psa_hash_operation_t *op = malloc(sizeof(*op));
+    if (op == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    *op = psa_hash_operation_init();
+    if (psa_hash_setup(op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+        psa_hash_abort(op);
+        free(op);
+        return ESP_FAIL;
+    }
+    h->op = op;
+    return ESP_OK;
+}
+
+void crypto_sha256_abort(crypto_sha256_t *h)
+{
+    if (h != NULL && h->op != NULL) {
+        psa_hash_abort((psa_hash_operation_t *)h->op);
+        free(h->op);
+        h->op = NULL;
+    }
+}
+
+esp_err_t crypto_sha256_update(crypto_sha256_t *h, const void *data, size_t len)
+{
+    if (h == NULL || h->op == NULL || (data == NULL && len > 0)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (psa_hash_update((psa_hash_operation_t *)h->op, (const uint8_t *)data, len) != PSA_SUCCESS) {
+        crypto_sha256_abort(h);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t crypto_sha256_finish(crypto_sha256_t *h, uint8_t out[CRYPTO_SHA256_LEN])
+{
+    if (h == NULL || h->op == NULL || out == NULL) {
+        crypto_sha256_abort(h);
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t n = 0;
+    const psa_status_t st = psa_hash_finish((psa_hash_operation_t *)h->op, out, CRYPTO_SHA256_LEN, &n);
+    crypto_sha256_abort(h); /* frees the operation (abort after finish is allowed and a no-op) */
+    return st == PSA_SUCCESS && n == CRYPTO_SHA256_LEN ? ESP_OK : ESP_FAIL;
 }
 
 /* HMAC-SHA256 with precomputed inner and outer states (RFC 2104): the key blocks are hashed once, every
@@ -628,4 +682,47 @@ esp_err_t crypto_gcm_open(const uint8_t key[CRYPTO_AES_KEY_LEN], const uint8_t n
         return st == PSA_ERROR_INVALID_SIGNATURE ? ESP_ERR_INVALID_RESPONSE : ESP_FAIL;
     }
     return ESP_OK;
+}
+
+/* ---------------------------------------------------------------- ECDSA */
+
+/* PSA status of a failed key import or verify: missing support and memory have their own codes, so the caller can
+ * tell them apart from a bad key (invalid) or a bad signature. */
+static esp_err_t ecdsa_err(psa_status_t st, esp_err_t invalid)
+{
+    switch (st) {
+    case PSA_ERROR_NOT_SUPPORTED:
+        return ESP_ERR_NOT_SUPPORTED;
+    case PSA_ERROR_INSUFFICIENT_MEMORY:
+        return ESP_ERR_NO_MEM;
+    case PSA_ERROR_INVALID_ARGUMENT:
+        return ESP_ERR_INVALID_ARG;
+    default:
+        return invalid;
+    }
+}
+
+esp_err_t crypto_ecdsa_p256_verify(const uint8_t pub[CRYPTO_P256_PUB_LEN], const uint8_t hash[CRYPTO_SHA256_LEN],
+                                   const uint8_t sig[CRYPTO_ECDSA_SIG_LEN])
+{
+    if (pub == NULL || hash == NULL || sig == NULL || pub[0] != 0x04) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_VERIFY_HASH);
+    psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+    mbedtls_svc_key_id_t id = 0;
+    psa_status_t st = psa_import_key(&attr, pub, CRYPTO_P256_PUB_LEN, &id);
+    psa_reset_key_attributes(&attr);
+    if (st != PSA_SUCCESS) {
+        return ecdsa_err(st, ESP_ERR_INVALID_ARG); /* INVALID_ARGUMENT: not a point on the curve */
+    }
+    st = psa_verify_hash(id, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, CRYPTO_SHA256_LEN, sig, CRYPTO_ECDSA_SIG_LEN);
+    psa_destroy_key(id);
+    if (st == PSA_SUCCESS) {
+        return ESP_OK;
+    }
+    return st == PSA_ERROR_INVALID_SIGNATURE ? ESP_ERR_INVALID_RESPONSE : ecdsa_err(st, ESP_FAIL);
 }

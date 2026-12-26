@@ -1,7 +1,8 @@
 /*
- * Thin crypto layer over PSA / mbedTLS (ESP-IDF): random numbers, SHA-256, PBKDF2-HMAC-SHA256, the
- * self-signed TLS certificate, and for the app protocol (OLP1, see lamp_pair_kdf.h) ECDH P-256, HMAC-SHA256,
- * HKDF-SHA256 and AES-256-GCM. psa_crypto_init() is done by ESP-IDF at startup.
+ * Thin crypto layer over PSA / mbedTLS (ESP-IDF): random numbers, SHA-256 (one-shot and streaming),
+ * PBKDF2-HMAC-SHA256, the self-signed TLS certificate, for the app protocol (OLP1, see lamp_pair_kdf.h) ECDH P-256,
+ * HMAC-SHA256, HKDF-SHA256 and AES-256-GCM, and ECDSA P-256 verification for signed firmware.
+ * psa_crypto_init() is done by ESP-IDF at startup.
  *
  * Nothing here logs key material, passwords or hashes.
  */
@@ -27,6 +28,23 @@ esp_err_t crypto_random(void *buf, size_t len);
 
 /** SHA-256 of data. */
 esp_err_t crypto_sha256(const void *data, size_t len, uint8_t out[CRYPTO_SHA256_LEN]);
+
+/** A running SHA-256 (PSA hash operation on the heap). op NULL = none. */
+typedef struct {
+    void *op;
+} crypto_sha256_t;
+
+/** Start a SHA-256 over data that comes in pieces. End it with crypto_sha256_finish() or crypto_sha256_abort(). */
+esp_err_t crypto_sha256_begin(crypto_sha256_t *h);
+
+/** Add len bytes. On an error the hash is aborted (h->op NULL). */
+esp_err_t crypto_sha256_update(crypto_sha256_t *h, const void *data, size_t len);
+
+/** The digest; the hash ends either way (h->op NULL). */
+esp_err_t crypto_sha256_finish(crypto_sha256_t *h, uint8_t out[CRYPTO_SHA256_LEN]);
+
+/** End the hash without a digest (no-op if none runs). */
+void crypto_sha256_abort(crypto_sha256_t *h);
 
 /** PBKDF2-HMAC-SHA256 (RFC 8018). iterations > 0. */
 esp_err_t crypto_pbkdf2_sha256(const void *password, size_t password_len, const uint8_t *salt, size_t salt_len,
@@ -132,6 +150,22 @@ esp_err_t crypto_gcm_seal(const uint8_t key[CRYPTO_AES_KEY_LEN], const uint8_t n
 esp_err_t crypto_gcm_open(const uint8_t key[CRYPTO_AES_KEY_LEN], const uint8_t nonce[CRYPTO_GCM_NONCE_LEN],
                           const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t in_len, uint8_t *out,
                           size_t out_size);
+
+/* ---------------------------------------------------------------- ECDSA P-256 (PSA) */
+
+#define CRYPTO_ECDSA_SIG_LEN 64 /**< raw r || s, 32 bytes each, big-endian */
+
+/**
+ * Verify an ECDSA P-256 signature over a SHA-256 digest (firmware manifests, main/fw.c).
+ * @param pub   uncompressed public key 0x04 || x || y
+ * @param hash  SHA-256 of the signed message
+ * @param sig   raw r || s
+ * @return ESP_OK if valid, ESP_ERR_INVALID_RESPONSE if the signature does not match, ESP_ERR_INVALID_ARG for a NULL
+ *         argument or a public key that is not a point on the curve, ESP_ERR_NOT_SUPPORTED if PSA lacks ECDSA P-256,
+ *         ESP_ERR_NO_MEM without memory, ESP_FAIL otherwise
+ */
+esp_err_t crypto_ecdsa_p256_verify(const uint8_t pub[CRYPTO_P256_PUB_LEN], const uint8_t hash[CRYPTO_SHA256_LEN],
+                                   const uint8_t sig[CRYPTO_ECDSA_SIG_LEN]);
 
 /** Wipe memory (not optimised away). */
 void crypto_wipe(void *p, size_t n);

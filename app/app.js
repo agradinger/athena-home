@@ -5,8 +5,9 @@ import { bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLig
 import { GATEWAY_SETTINGS, gatewayRequester } from "./lib/gateway.js";
 import { PAIR_TIMEOUT_MS, PairingRun } from "./lib/pairing.js";
 import { layout } from "./lib/patterns.js";
-import { GATEWAY_ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "./lib/route.js";
+import { GATEWAY_ADVERT_WAIT_MS, LAN_MAX_AGE_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "./lib/route.js";
 import { LEGACY, adoptGateway, deleteGateway, deleteLight, gatewaysToDrop, listGateways, listLights, putLight } from "./lib/store.js";
+import { ManifestCache, Updater, checkText, fetchManifest, updateHint, versionText } from "./lib/update.js";
 
 const OLUI = window.OLUI;
 const $ = (id) => document.getElementById(id);
@@ -31,6 +32,12 @@ const MESSAGES = {
   internal: "The light had a problem. Please try again.",
   // Same wording as the light's own message (main/olp_link.c)
   ble_only: "Pairing works only over Bluetooth, next to the light.",
+  // firmware update (main/fw.c words its own reasons; these are the fallbacks)
+  not_newer: "The light already runs this version or a newer one.",
+  bad_signature: "The update's signature is not valid. Nothing was changed.",
+  no_verify: "This firmware cannot check update signatures. Update it from the PC.",
+  no_wifi: "The light has no Wi-Fi connection. Update it over Bluetooth, next to the light.",
+  download_failed: "The update could not be downloaded. Please try again.",
 };
 // Errors of the gateway itself (gateway.hello, gateway.route, its connection): e.source === "gateway"
 const GATEWAY_MESSAGES = {
@@ -50,6 +57,7 @@ const GATEWAY_MESSAGES = {
 };
 const errText = (e) =>
   (e && e.source === "gateway" && GATEWAY_MESSAGES[e.code]) || (e && MESSAGES[e.code]) || (e && e.message) || (e && e.code) || String(e);
+const TRANSPORT_CODES = new Set(["send_failed", "timeout", "disconnected"]);
 const RESTART_WAIT_MS = 20000; // a reply with restart: true, then reconnect
 const roleName = (light) => (light.role === "admin" ? "Admin" : "User");
 const subText = (light, via) => roleName(light) + (via ? " · via gateway" : " · Bluetooth");
@@ -74,6 +82,12 @@ let lan = null; // the last gateway.lan answer of this page session: {at, lights
 let homeAt = 0; // when the home list last looked for the devices
 let homeRun = null; // the running home refresh: {flow, ctrl}
 let homeLost = false; // devices are stored, but the browser handed out none of them: show Reconnect
+let homeLast = null; // the last renderHome() arguments: drawn again once the manifest is there
+let fwUi = null; // the Firmware card on the light screen: {updater, destroy}
+let fwRun = null; // a running update of the light screen: {kind: "wifi" | "bluetooth"}; a drop does not go home then
+let fwPending = null; // {dev_id, version}: the update we wait for; the next hello tells whether it is installed
+// the published manifest for the home tile hint: at most every 30 minutes, no light is connected for it
+const manifests = new ManifestCache(() => fetchManifest());
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -105,6 +119,8 @@ function hangUp() {
   if (ui) { ui.destroy(); ui = null; }
   if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
   if (gatewayUi) { gatewayUi.destroy(); gatewayUi = null; }
+  destroyFirmware();
+  fwRun = null;
   if (sender) { sender.cancel(); sender = null; }
   if (client) {
     const c = client;
@@ -150,6 +166,11 @@ async function refreshHome(flow) {
   if (!lights.length && !gateways.length) homeLost = false;
   const look = Date.now() - homeAt >= HOME_REFRESH_MS && (lights.length > 0 || gateways.length > 0);
   renderHome(lights, gateways, look, "");
+  if (lights.some((l) => l.role === "admin" && l.fw_app === true)) {
+    manifests.get().then(() => {
+      if (flow === flowId && homeLast && !document.querySelector('section[data-view="home"]').hidden) renderHome(...homeLast);
+    });
+  }
   if (!look) return;
   const run = { flow, ctrl: new AbortController() };
   homeRun = run;
@@ -234,10 +255,12 @@ function setHomeStatus(text) {
 
 // Tiles of the home list, the gateway list and the Reconnect banner. checking: the search still runs.
 function renderHome(lights, gateways, checking, status) {
+  homeLast = [lights, gateways, checking, status];
   setHomeStatus(checking ? $("home_status").textContent : status);
   const box = $("tiles");
   box.replaceChildren();
   const rows = homeList(lights, lan, rssiOf, { checking, watching: watchingWorks() });
+  const freshLan = lan && Date.now() - lan.at <= LAN_MAX_AGE_MS ? lan.lights : [];
   for (const r of rows) {
     const t = document.createElement("button");
     t.type = "button";
@@ -250,7 +273,9 @@ function renderHome(lights, gateways, checking, status) {
       t.dataset.devId = r.light.dev_id;
       n.textContent = r.light.name; // names come from the light: never innerHTML
       const reach = REACH[r.reach] ? " · " + REACH[r.reach] : "";
-      st.textContent = roleName(r.light) + reach + (r.old ? " · update the light to use a gateway" : "");
+      const onLan = freshLan.find((l) => l && l.dev === r.light.dev_id);
+      const hint = updateHint(r.light, onLan, manifests.value) ? " · Update available" : "";
+      st.textContent = roleName(r.light) + reach + (r.old ? " · update the light to use a gateway" : "") + hint;
       t.onclick = () => openLight(r.light);
     } else {
       t.dataset.newDev = r.dev;
@@ -529,6 +554,12 @@ function adopt(c) {
     if (client !== c) return;
     client = null;
     if (pairRun) pairRun.abort("disconnected");
+    // over Bluetooth the update connects again by itself; a download ends with the light's restart
+    if (fwRun && fwRun.kind === "bluetooth") return;
+    if (fwRun && fwRun.kind === "wifi" && fwUi && fwUi.updater.downloading()) {
+      fwUi.updater.lost({ code: "disconnected" });
+      return;
+    }
     goHome(reason, true);
   };
 }
@@ -740,7 +771,20 @@ async function openSession(c, light, bleId, via) {
       light.name = hello.dev.name; // a rename shows here, after the light's restart
       changed = renamed = true;
     }
+    // for the home tile hint: the version and whether it can be updated from the app
+    const fw = typeof hello.dev.fw === "string" ? hello.dev.fw : undefined;
+    const fwApp = Array.isArray(hello.ops) && hello.ops.includes("fw.status");
+    if (light.fw !== fw || light.fw_app !== fwApp) {
+      light.fw = fw;
+      light.fw_app = fwApp;
+      changed = true;
+    }
     if (changed) await putLight(light);
+    let updated = "";
+    if (fwPending && fwPending.dev_id === light.dev_id) {
+      updated = fw === fwPending.version ? "Updated to " + fw + "." : "The update was not installed. The light runs " + (fw || "its old version") + ". Please try again.";
+      fwPending = null;
+    }
     await c.startSession(light.phone_id, light.key);
     const sd = await c.request("schema.get");
     const schema = sd && sd.controls ? sd : sd && sd.schema;
@@ -756,6 +800,7 @@ async function openSession(c, light, bleId, via) {
     if (flow !== flowId || client !== c) return;
     showLight(c, light, hello, schema, valuesOf(st), settings, via);
     if (renamed) toast("The light is now called " + light.name);
+    if (updated) toast(updated, updated.startsWith("The update was not"));
   } catch (e) {
     if (flow === flowId) goHome(errText(e), true);
   }
@@ -780,17 +825,20 @@ function showLight(c, light, hello, schema, values, settings, via) {
   ui = OLUI.render($("light_card"), schema, { onChange: sender.change, busy: sender.busy, switchHost: $("light_header") });
   ui.update(values);
   ui.redraw();
-  showSettings(c, light, settings, via);
+  showSettings(c, light, settings, via, hello);
   c.onEvent = (ev) => {
     if (ev.ev === "state" && ev.values && ui) ui.update(ev.values);
     if (ev.ev === "settings" && Array.isArray(ev.ids) && settingsUi) settingsUi.refresh(ev.ids);
+    if (ev.ev === "settings" && fwUi) fwUi.updater.event(ev);
   };
 }
 
 // Settings from the light (settings_schema.json); only the groups of this phone's role. Over a gateway
 // wifi.set and wifi.forget work as well: the reply comes first, then the light leaves the Wi-Fi and the link drops.
-function showSettings(c, light, settings, via) {
+// Admin phones also get the app's own Firmware card (between Diagnostics and Reset).
+function showSettings(c, light, settings, via, hello) {
   if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
+  destroyFirmware();
   $("settings_box").hidden = !settings;
   if (!settings) return;
   try {
@@ -806,7 +854,7 @@ function showSettings(c, light, settings, via) {
         putLight(light).catch((e) => toast("The new role could not be saved on this phone: " + errText(e), true));
         $("light_sub").textContent = subText(light, via);
         toast(role === "admin" ? "This phone is an admin phone now." : "This phone is a user phone now.");
-        showSettings(c, light, settings, via);
+        showSettings(c, light, settings, via, hello);
       },
       onRestart: (data) => waitForRestart(light, data),
       onForget: (data) => forgetHere(light, data && typeof data.message === "string" ? data.message : "This light forgot this phone."),
@@ -814,7 +862,136 @@ function showSettings(c, light, settings, via) {
   } catch (e) {
     $("settings_box").hidden = true;
     toast("Settings could not be shown. The app may need an update.", true);
+    return;
   }
+  showFirmware(c, light, hello, via);
+}
+
+/* ---------------------------------------------------------------- firmware (lib/update.js) */
+
+function destroyFirmware() {
+  if (fwUi) { fwUi.destroy(); fwUi = null; }
+}
+
+// The Firmware card: admin phones, lights that list fw.status. Drawn from the Updater's view; all texts as text.
+function showFirmware(c, light, hello, via) {
+  destroyFirmware();
+  if (light.role !== "admin" || !hello || !Array.isArray(hello.ops) || !hello.ops.includes("fw.status")) return;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  };
+  const button = (cls, text) => Object.assign(el("button", cls, text), { type: "button" });
+  const card = el("div", "card");
+  card.dataset.fw = "";
+  const version = el("div", "stat");
+  const check = el("div", "stat");
+  const install = button("btn", "Install");
+  const ask = el("div", "fw-ask");
+  const askText = el("div", "muted");
+  const askRow = el("div", "row");
+  const askGo = button("btn", "Update over Bluetooth");
+  const askNo = button("btn sec", "Cancel");
+  askRow.append(askNo, askGo);
+  ask.append(askText, askRow);
+  const stop = button("btn sec", "Cancel update");
+  const msg = el("div", "msg");
+  card.append(el("h2", "", "Firmware"), version, check, install, ask, stop, msg);
+  const reset = $("settings_box").querySelector('[data-group="reset"]');
+  $("settings_box").insertBefore(card, reset);
+
+  const draw = (v) => {
+    // a failed or cancelled download no longer holds the connection: a drop goes home again
+    if (fwRun && fwRun.kind === "wifi" && v.phase !== "fetching") fwRun = null;
+    version.textContent = versionText(v.version, v.unconfirmed);
+    check.textContent = v.check === "checking" ? "Checking for updates…" : checkText(v.manifest, v.version, v.check === "failed");
+    install.hidden = !(v.check === "newer" && (v.phase === "idle" || v.phase === "failed"));
+    if (v.manifest) install.textContent = "Install " + v.manifest.version.split("-")[0];
+    ask.hidden = v.phase !== "ask";
+    askText.textContent = v.ask;
+    stop.hidden = v.phase !== "fetching";
+    const p = v.phase === "fetching" ? "The light downloads the update: " + v.progress + " %" : v.phase === "running" ? "An update is running on the light: " + v.progress + " %" : "";
+    msg.textContent = [p, v.message].filter(Boolean).join(" · ");
+    msg.className = "msg" + (v.phase === "failed" ? " err" : "");
+  };
+  const updater = new Updater({
+    client: c,
+    via: via || null,
+    reconnect: () => reconnectDirect(light),
+    onChange: draw,
+    onRestart: (data) => {
+      if (updater.view.manifest) fwPending = { dev_id: light.dev_id, version: updater.view.manifest.version };
+      fwRun = null;
+      waitForRestart(light, data);
+    },
+  });
+  install.onclick = async () => {
+    await updater.install();
+    if (updater.view.phase === "fetching") fwRun = { kind: "wifi" };
+  };
+  askNo.onclick = () => updater.dismiss();
+  askGo.onclick = () => updateOverBluetooth(light, updater);
+  stop.onclick = () => updater.cancel();
+  fwUi = { updater, destroy: () => card.remove() };
+  draw(updater.view);
+  updater.load().then((v) => { if (v.manifest) manifests.set(v.manifest); });
+}
+
+// Over direct Bluetooth: a progress screen with Cancel instead of the light screen; a drop connects again once.
+async function updateOverBluetooth(light, updater) {
+  const flow = ++flowId;
+  fwRun = { kind: "bluetooth" };
+  if (ui) { ui.destroy(); ui = null; }
+  if (sender) { sender.cancel(); sender = null; }
+  if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
+  const keep = fwUi;
+  fwUi = null; // the card stays out of the light screen's teardown until this ends
+  busy("Downloading the update…");
+  $("busy_cancel").onclick = () => { $("busy_text").textContent = "Cancelling…"; updater.cancel(); };
+  const restoreCancel = () => { $("busy_cancel").onclick = () => goHome(); };
+  try {
+    await updater.sendBluetooth({
+      onProgress: (p) => {
+        if (flow === flowId) $("busy_text").textContent = "Updating over Bluetooth: " + p + " %. Keep the phone next to the light and the light plugged in.";
+      },
+    });
+    restoreCancel(); // onRestart has taken over (waitForRestart)
+    if (keep) keep.destroy(); // the light screen after the restart draws a new card
+  } catch (e) {
+    restoreCancel();
+    if (keep) keep.destroy();
+    fwRun = null;
+    if (flow !== flowId) return;
+    const c = updater.client;
+    // an update error carries the light's or the updater's own reason (still checking, wrong device, out of reach);
+    // the client's own transport errors keep the wording of MESSAGES (no raw Web Bluetooth text)
+    const text =
+      e && e.code === "cancelled"
+        ? "Update cancelled. Nothing was changed."
+        : e && e.message && e.message !== e.code && !TRANSPORT_CODES.has(e.code)
+          ? e.message
+          : errText(e);
+    if (c && !c.closed && client === c) {
+      await openSession(c, light, undefined, null); // back to the light screen on the same connection
+      toast(text, e && e.code !== "cancelled");
+    } else {
+      goHome(text, e && e.code !== "cancelled");
+    }
+  }
+}
+
+// A new direct connection with a session (the Bluetooth update's one resume after a drop).
+async function reconnectDirect(light) {
+  const found = await findLight(light.ble_id);
+  if (!found) throw Object.assign(new Error("The light is out of reach. Bring the phone next to it and try again."), { code: "disconnected" });
+  const c = await connect(found.device);
+  adopt(c);
+  const hello = await c.hello();
+  if (!hello.dev || hello.dev.id !== light.dev_id) throw new Error("This is a different light.");
+  await c.startSession(light.phone_id, light.key);
+  return c;
 }
 
 // The light restarts: hang up, wait, then connect again (openSession takes the name from hello).

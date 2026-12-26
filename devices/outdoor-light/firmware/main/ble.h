@@ -44,7 +44,7 @@ esp_err_t ble_send(uint16_t conn_handle, uint32_t gen, const uint8_t *msg, size_
 
 /**
  * True once a paired phone's sealed request over Bluetooth passed tag, counter and phone checks (a gateway link does
- * not count). Unused until stage C (updates over Bluetooth).
+ * not count). Latched since boot; it confirms a new firmware (app_main.c), as HTTPS does.
  */
 bool ble_had_authenticated_request(void);
 

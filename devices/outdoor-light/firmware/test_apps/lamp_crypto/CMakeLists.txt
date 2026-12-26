@@ -1,4 +1,5 @@
-# Device test app for components/lamp_crypto: RFC 7914 PBKDF2 vectors, PBKDF2 timing, certificate, OLP1 vectors.
+# Device test app for components/lamp_crypto: RFC 7914 PBKDF2 vectors, PBKDF2 timing, certificate, OLP1 vectors,
+# streaming SHA-256 and ECDSA P-256 verify (firmware signature vectors).
 # BUILD ONLY for the installed light: its partition table differs, flashing it can damage the light's NVS.
 # Run it only on a spare XIAO ESP32-S3. Writes nothing to NVS itself.
 cmake_minimum_required(VERSION 3.22)

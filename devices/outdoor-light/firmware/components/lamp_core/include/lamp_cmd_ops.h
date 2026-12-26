@@ -12,7 +12,9 @@
  *   auth.user_get, auth.set_user, auth.clear_user,
  *   phones.get, phones.forget_all,
  *   matrix.test, diag.get, diag.log,
- *   reset.accounts
+ *   reset.accounts,
+ *   fw.status, fw.fetch, fw.begin,     admin phones only (firmware update, lamp_fw.h; fw.begin, fw.chunk and
+ *   fw.chunk, fw.end, fw.cancel        fw.end only over direct Bluetooth, checked by the handler)
  * A plain op may also be sent sealed.
  */
 #pragma once

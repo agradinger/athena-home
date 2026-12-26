@@ -1,5 +1,7 @@
-# Tests the Bluetooth app (app/) and publishes it on GitHub Pages.
-# One-time setup: Settings -> Pages -> Source: GitHub Actions.
+# Tests the Bluetooth app (app/) and publishes it on GitHub Pages, together with the signed firmware of the outdoor
+# light under fw/ (devices/outdoor-light/firmware/README.md, "Update (OTA)").
+# One-time setup: Settings -> Pages -> Source: GitHub Actions; repository secret FW_SIGNING_KEY (P-256 private key,
+# PEM). The key is only written to a temporary file in the sign job and deleted right after; it is never printed.
 name: Pages
 
 on:
@@ -7,8 +9,15 @@ on:
     branches: [main]
     paths:
       - "app/**"
-      - "devices/outdoor-light/firmware/main/schema.json" # the app tests check it
-      - "devices/outdoor-light/firmware/main/settings_schema.json" # the app tests check it
+      - "devices/outdoor-light/firmware/main/**"
+      - "devices/outdoor-light/firmware/components/**"
+      - "devices/outdoor-light/firmware/CMakeLists.txt"
+      - "devices/outdoor-light/firmware/sdkconfig"
+      - "devices/outdoor-light/firmware/sdkconfig.defaults"
+      - "devices/outdoor-light/firmware/partitions.csv"
+      - "devices/outdoor-light/firmware/dependencies.lock"
+      - "devices/outdoor-light/firmware/tools/fw_manifest.py"
+      - "shared/components/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -29,9 +38,99 @@ jobs:
           node-version: 24
       # quoted glob: Node expands it; a bare directory is not accepted by node --test
       - run: node --test "app/test/*.test.mjs"
+      # the signing tool against the vectors (TEST key only)
+      - run: python3 devices/outdoor-light/firmware/tools/fw_manifest.py --verify-vectors app/test/vectors/fw-sign-v1.json
+
+  # Builds the light's firmware with the version r<seq>-<sha7>: seq counts the commits that touched the firmware
+  # inputs (README "Build"), sha7 is the last of them. The whole history is needed for the count; --full-history
+  # counts every such commit, also on merged side branches, so seq only grows. The build has no date or time in it
+  # (CONFIG_APP_COMPILE_TIME_DATE off), so a rebuild of the same inputs gives the same image and sha256.
+  firmware:
+    needs: test
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.1
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      seq: ${{ steps.version.outputs.seq }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Version
+        id: version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          FW=devices/outdoor-light/firmware
+          set -- "$FW/main" "$FW/components" "$FW/CMakeLists.txt" "$FW/sdkconfig" "$FW/sdkconfig.defaults" \
+                 "$FW/partitions.csv" "$FW/dependencies.lock" shared/components app/ui.js
+          SEQ=$(git rev-list --count --full-history HEAD -- "$@")
+          SHA7=$(git log -1 --full-history --format=%H -- "$@" | cut -c1-7)
+          if ! [ "$SEQ" -ge 1 ] || [ "${#SHA7}" -ne 7 ]; then echo "::error::no firmware version ($SEQ, $SHA7)"; exit 1; fi
+          echo "seq=$SEQ" >> "$GITHUB_OUTPUT"
+          echo "version=r$SEQ-$SHA7" >> "$GITHUB_OUTPUT"
+          echo "firmware version r$SEQ-$SHA7"
+      - name: Build
+        working-directory: devices/outdoor-light/firmware
+        env:
+          OUTDOOR_LIGHT_FW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          idf.py build
+          # the tracked sdkconfig is the configuration; a build that changes it means it was not committed
+          git diff --quiet -- sdkconfig || echo "::warning::the build changed sdkconfig: commit the updated file"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-unsigned
+          path: devices/outdoor-light/firmware/build/OutdoorLight.bin
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs the image (ECDSA P-256) and checks the manifest against the public key the light trusts (main/fw_key.c).
+  sign:
+    needs: firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-unsigned
+          path: unsigned
+      - name: Sign
+        env:
+          FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
+          SEQ: ${{ needs.firmware.outputs.seq }}
+          VERSION: ${{ needs.firmware.outputs.version }}
+        run: |
+          set +x
+          if [ -z "$FW_SIGNING_KEY" ]; then echo "::error::the repository secret FW_SIGNING_KEY is not set"; exit 1; fi
+          mkdir fw
+          cp unsigned/OutdoorLight.bin "fw/OutdoorLight-r$SEQ.bin"
+          KEY="$RUNNER_TEMP/fw_signing_key.pem"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077 && printf '%s\n' "$FW_SIGNING_KEY" > "$KEY")
+          unset FW_SIGNING_KEY
+          python3 devices/outdoor-light/firmware/tools/fw_manifest.py --sign "$KEY" --bin "fw/OutdoorLight-r$SEQ.bin" \
+            --seq "$SEQ" --version "$VERSION" fw/outdoor-light.json
+          rm -f "$KEY"
+      - name: Verify against main/fw_key.c
+        env:
+          SEQ: ${{ needs.firmware.outputs.seq }}
+        run: |
+          python3 devices/outdoor-light/firmware/tools/fw_manifest.py --verify devices/outdoor-light/firmware/main/fw_key.c \
+            fw/outdoor-light.json --bin "fw/OutdoorLight-r$SEQ.bin"
+          ls -l fw
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: fw/
+          if-no-files-found: error
+          retention-days: 1
 
   build:
-    needs: test
+    needs: [test, sign]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -44,8 +143,15 @@ jobs:
         run: |
           sed -i "s/^const VERSION = \"dev\";$/const VERSION = \"${GITHUB_SHA}\";/" _site/sw.js
           grep -q "^const VERSION = \"${GITHUB_SHA}\";$" _site/sw.js
-      # Stage C: the firmware goes here. Build it (or download it from a firmware job) and
-      # write the images and their manifest to _site/fw/ before the upload below.
+      # the signed firmware: fw/outdoor-light.json (manifest) and fw/OutdoorLight-rN.bin (image); not precached
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: _site/fw
+      - name: Check the firmware files
+        run: |
+          test -s _site/fw/outdoor-light.json
+          ls _site/fw/OutdoorLight-r*.bin
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site

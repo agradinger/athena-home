@@ -16,6 +16,7 @@
 #include "auth.h"
 #include "ble.h"
 #include "cmd.h"
+#include "fw.h"
 #include "hub.h"
 #include "lamp_core.h"
 #include "lamp_crypto.h"
@@ -43,7 +44,7 @@ static const char *TAG = "ops";
 
 #define LOW_MEMORY_TEXT "The light is low on memory. Please try again"
 #define SAVE_FAILED_TEXT "Saving failed. Please try again"
-#define UNCONFIRMED_TEXT "The light is still checking its new software. Please try again in a few minutes"
+#define UNCONFIRMED_TEXT OPS_UNCONFIRMED_TEXT
 #define NOT_NOW_TEXT "Not possible right now. Please wait a moment and try again"
 #define WIFI_CRED_TEXT "The Wi-Fi name needs 1 to 32 characters, the password 8 to 63 (or none for an open network)"
 #define PASSWORD_TEXT "The password needs 1 to 128 characters"
@@ -57,7 +58,7 @@ static portMUX_TYPE s_listen_mux = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t s_restart_timer;
 static atomic_bool s_restart_pending;
 
-static const char *const s_event_names[] = { "wifi", "phones", "user_pw" }; /* bit 0, 1, 2 */
+static const char *const s_event_names[] = { "wifi", "phones", "user_pw", "fw" }; /* bit 0, 1, 2, 3 */
 
 esp_err_t ops_add_listener(ops_listener_t cb)
 {
@@ -124,6 +125,7 @@ static void restart_cb(void *arg)
 
 esp_err_t ops_init(void)
 {
+    fw_init(); /* the update lock: before the web upload or an app update can ask for it */
     if (s_restart_timer == NULL) {
         const esp_timer_create_args_t args = { .callback = restart_cb, .name = "ops_restart" };
         const esp_err_t err = esp_timer_create(&args, &s_restart_timer);
@@ -465,6 +467,9 @@ static bool op_wifi_set(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_err
     if (ops_update_unconfirmed()) {
         return fail(err, "busy", UNCONFIRMED_TEXT);
     }
+    if (fw_busy()) {
+        return fail(err, "busy", OPS_UPDATE_RUNNING_TEXT);
+    }
     const cJSON *ssid = cJSON_GetObjectItemCaseSensitive(args, "ssid");
     const cJSON *pw = cJSON_GetObjectItemCaseSensitive(args, "password");
     const char *password = cJSON_IsString(pw) ? pw->valuestring : NULL;
@@ -492,6 +497,9 @@ static bool op_wifi_forget(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_
     (void)args;
     if (ops_update_unconfirmed()) {
         return fail(err, "busy", UNCONFIRMED_TEXT);
+    }
+    if (fw_busy()) {
+        return fail(err, "busy", OPS_UPDATE_RUNNING_TEXT);
     }
     if (net_forget() != ESP_OK) {
         return fail(err, "busy", NOT_NOW_TEXT);
@@ -526,6 +534,9 @@ static bool op_name_set(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_err
 {
     if (ops_update_unconfirmed()) {
         return fail(err, "busy", UNCONFIRMED_TEXT);
+    }
+    if (fw_busy()) {
+        return fail(err, "busy", OPS_UPDATE_RUNNING_TEXT);
     }
     const char *name = arg_string(args, "name");
     if (!name_valid(name)) {
@@ -767,6 +778,9 @@ static bool op_reset_accounts(const cJSON *args, ops_ctx_t *ctx, cJSON **data, o
     if (ops_update_unconfirmed()) {
         return fail(err, "busy", UNCONFIRMED_TEXT);
     }
+    if (fw_busy()) {
+        return fail(err, "busy", OPS_UPDATE_RUNNING_TEXT);
+    }
     cJSON *o = NULL;
     if (!reply_message(&o, err,
                        "Accounts and settings erased. Wi-Fi stays. The light restarts. Then unplug it, plug it in "
@@ -813,6 +827,12 @@ static const struct {
     { "diag.get", op_diag_get },
     { "diag.log", op_diag_log },
     { "reset.accounts", op_reset_accounts },
+    { "fw.status", fw_op_status },
+    { "fw.fetch", fw_op_fetch },
+    { "fw.begin", fw_op_begin },
+    { "fw.chunk", fw_op_chunk },
+    { "fw.end", fw_op_end },
+    { "fw.cancel", fw_op_cancel },
 };
 
 bool ops_run(const char *name, const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)

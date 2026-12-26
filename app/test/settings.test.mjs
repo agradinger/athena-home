@@ -440,10 +440,11 @@ test("forget reply: onForget gets the reply and wins over restart", async () => 
 
 test("every new op of the settings is admin only in the light's op table", () => {
   for (const op of ["device.get", "name.set", "auth.user_get", "auth.set_user", "auth.clear_user", "phones.get",
-    "phones.forget_all", "matrix.test", "diag.get", "diag.log", "reset.accounts", "auth.drop"]) {
+    "phones.forget_all", "matrix.test", "diag.get", "diag.log", "reset.accounts", "auth.drop",
+    "fw.status", "fw.fetch", "fw.begin", "fw.chunk", "fw.end", "fw.cancel"]) {
     assert.equal(OPS[op], "admin", op);
   }
-  assert.equal(Object.keys(OPS).length, 29);
+  assert.equal(Object.keys(OPS).length, 35);
 });
 
 test("Sign out as admin: admin phones only, asks first, the user role reaches the app, last_admin is shown", async () => {

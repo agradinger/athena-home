@@ -9,8 +9,8 @@
  *
  * Ops here: schema.get, state.get, state.set, settings.schema, wifi.*, auth.set_admin, device.get, name.set,
  * auth.user_get, auth.set_user, auth.clear_user, phones.get, phones.forget_all, matrix.test, diag.get, diag.log,
- * reset.accounts. Pairing, session start, hello, auth.elevate and auth.drop stay with the transport (they need its
- * session).
+ * reset.accounts, and the firmware update fw.* (fw.c). Pairing, session start, hello, auth.elevate and auth.drop stay
+ * with the transport (they need its session).
  *
  * Settings events: ops_notify(ids) tells every listener which info items of the settings description changed
  * (OPS_EV_*); olp_worker (Bluetooth, gateway links) and the web page's event stream send them on. Nothing here logs op
@@ -37,9 +37,14 @@ extern "C" {
 #define OPS_EV_WIFI (1u << 0)    /**< "wifi" */
 #define OPS_EV_PHONES (1u << 1)  /**< "phones" */
 #define OPS_EV_USER_PW (1u << 2) /**< "user_pw" */
-#define OPS_EV_ALL (OPS_EV_WIFI | OPS_EV_PHONES | OPS_EV_USER_PW)
+#define OPS_EV_FW (1u << 3)      /**< "fw": the firmware update's state or progress (fw.status), not an info item */
+#define OPS_EV_ALL (OPS_EV_WIFI | OPS_EV_PHONES | OPS_EV_USER_PW | OPS_EV_FW)
 
-/** Where a request came from (only used in log lines). */
+/* "busy" texts shared with fw.c */
+#define OPS_UNCONFIRMED_TEXT "The light is still checking its new software. Please try again in a few minutes"
+#define OPS_UPDATE_RUNNING_TEXT "An update is running. Please try again when it is finished"
+
+/** Where a request came from (log lines; the firmware update over Bluetooth needs OPS_VIA_BLE). */
 typedef enum {
     OPS_VIA_BLE,
     OPS_VIA_HTTPS,
@@ -48,8 +53,9 @@ typedef enum {
 
 /** Per-request context: set by the transport, read and updated by ops_run(). */
 typedef struct {
-    ops_transport_t transport; /**< in: for the log */
+    ops_transport_t transport; /**< in: for the log, and fw.begin/chunk/end accept only OPS_VIA_BLE */
     cmd_role_t role;           /**< in: role of the caller's session (CMD_ROLE_NONE: refused) */
+    const uint8_t *phone_id;   /**< in: the session's phone (PHONE_ID_LEN bytes), NULL without one */
     bool restart_after_reply;  /**< out: call ops_restart_later() once the reply was sent */
 } ops_ctx_t;
 
@@ -76,7 +82,7 @@ bool ops_run(const char *name, const cJSON *args, ops_ctx_t *ctx, cJSON **data, 
 /** Overwrite every string in the tree (a request may hold a password), then free it. NULL is ignored. */
 void ops_delete_wiped(cJSON *root);
 
-/** The running image still waits for its confirmation by HTTPS (app_main.c): nothing may restart or cut Wi-Fi. */
+/** The running image still waits for its confirmation (app_main.c): nothing may restart it or cut Wi-Fi. */
 bool ops_update_unconfirmed(void);
 
 /** Restart in about a second (the shutdown handlers save the light). From then on ops_restart_pending() is true. */

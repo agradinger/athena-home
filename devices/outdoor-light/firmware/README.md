@@ -16,7 +16,17 @@ idf.py build
 ```
 
 Settings (GPIO, LED count, colour order, current limit, times, matrix, PBKDF2, pairing window, pairing runs, pairing
-RSSI): `idf.py menuconfig` → "Outdoor Light".
+RSSI, firmware download address): `idf.py menuconfig` → "Outdoor Light".
+
+**Version:** CI builds with `OUTDOOR_LIGHT_FW_VERSION=r<seq>-<sha7>` (the top-level `CMakeLists.txt` uses it as
+`PROJECT_VER` only if it is set). `seq` is `git rev-list --count --full-history HEAD --` over the firmware inputs
+(`--full-history` counts every commit that touched them, also on merged side branches, so seq only grows): `firmware/main`,
+`firmware/components`, `firmware/CMakeLists.txt`, `sdkconfig`, `sdkconfig.defaults`, `partitions.csv`,
+`dependencies.lock`, `shared/components` and `app/ui.js`; `sha7` is the first 7 hex digits of the last commit that
+touched them. A local build keeps the `git describe` version and counts as **seq 0**, so the light accepts any
+published image after it (see "Update (OTA)"). The image carries no build date or time
+(`CONFIG_APP_COMPILE_TIME_DATE` off in `sdkconfig.defaults`): the same inputs give the same image, so a later deploy
+of the same seq publishes the same sha256 and a manifest a phone already holds stays valid.
 
 Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `sdkconfig.old`, `dependencies.lock`,
 `test_apps/host/build/`. The icons are made by `python tools/make_icons.py` (standard library only).
@@ -30,13 +40,20 @@ Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `s
   chunk, a split header, end of stream mid-message, reset), pairing gate (window, runs, proximity, roles), phone table, op table and replay counter, the log tail of
   `diag.log` (`test_log_tail.c`: line start, plain text, valid UTF-8, size budget), the comparison
   pictures (`test_pair_matrix.c`), the light modes and their frame current (`test_light_fx.c`) and the OLP1 byte layouts against the app's vectors `app/test/vectors/pair-v1.json`
-  (`test_olp1.c`: commitment, SAS, transcript, keys, MACs, session keys, both sealed frames, b64url).
+  (`test_olp1.c`: commitment, SAS, transcript, keys, MACs, session keys, both sealed frames, b64url), and the
+  firmware update core (`test_fw.c`: version format, signed message against `app/test/vectors/fw-sign-v1.json`,
+  manifest fields, piece offsets, the idle limit).
 - `test_apps/lamp_core`: the same tests on a device (build, flash, result on the console).
-- `test_apps/lamp_crypto`: PBKDF2 (RFC 7914 vectors, timing), SHA-256, certificate, ECDH (NIST vectors and the app's
-  keys), HKDF, HMAC, AES-GCM, the full OLP1 chain and tampered frames. Writes no NVS.
+- `test_apps/lamp_crypto`: PBKDF2 (RFC 7914 vectors, timing), SHA-256 (one-shot and streaming), certificate, ECDH
+  (NIST vectors and the app's keys), HKDF, HMAC, AES-GCM, the full OLP1 chain and tampered frames, ECDSA P-256 verify
+  against `fw-sign-v1.json` (valid, tampered signature, tampered message). Writes no NVS.
   **Build only** for the built-in light: its partition table differs, flashing it onto the light could damage the
   settings. Run it only on a spare XIAO.
 - The app's own tests: `node --test "app/test/*.test.mjs"` in the repo root (pairing against the same vectors).
+- **Firmware manifest** (standard library plus the `openssl` command): `python tools/fw_manifest.py --verify-vectors
+  ../../../app/test/vectors/fw-sign-v1.json` checks the vector file (exit code 0 = as expected);
+  `python tools/fw_manifest.py --verify main/fw_key.c <manifest> [--bin <image>]` checks a manifest (and its image)
+  against the public key compiled into the firmware.
 - **LAN link on the running light** (standard library only): `python tools/lan_probe.py <host>` checks that `hello`
   has `proto` 1 and no `mtu`, that `pair.start` answers `ble_only`, that a length of 0 closes the connection, that a
   third connection is not served while 2 are open, and that a link without an authenticated session closes after
@@ -44,8 +61,8 @@ Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `s
 
 ## Flashing (first time only, afterwards by update)
 
-Once the light is built into its housing there is no USB and no serial console any more: updates only by web
-update (OTA), recovery only by the automatic rollback, logs only in the app or the admin area ("Diagnostics").
+Once the light is built into its housing there is no USB and no serial console any more: updates only over the air
+(web page or app, see "Update (OTA)"), recovery only by the automatic rollback, logs only in the app or the admin area ("Diagnostics").
 
 
 1. **Disconnect the power supply** (pull the mains plug). Never USB to a PC while the power supply is on.
@@ -127,20 +144,22 @@ The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light
   a wrong login). An admin phone can give up its admin role (app: Settings → Phones → **Sign out as admin**): it is
   saved as a user phone and its very next request is a user request. Refused ("Set an admin password first, so you
   can become admin again.") while no admin password is set and this is the only admin phone.
-- **Settings in the app**: everything except the firmware update works in the app. An admin phone sees **Wi-Fi**
+- **Settings in the app**: everything works in the app, the firmware update too (the web page keeps its own upload,
+  see "Update (OTA)"). An admin phone sees **Wi-Fi**
   (status, Search, Connect, Forget Wi-Fi), **Name** (name, host names and addresses; Rename), **Phones** (number of
   phones and admin phones, pairing state, Open pairing, Forget all phones, Sign out as admin), **Admin password** (set or change it,
   without the 30-minute window; web logins as admin end), **User password** (whether one is set; set, change or
-  remove it), **Matrix test**, **Diagnostics** (Show diagnostics, Show log) and **Reset** (Reset accounts &
-  settings). A user phone sees only **Become admin**.
+  remove it), **Matrix test**, **Diagnostics** (Show diagnostics, Show log), **Firmware** (version, whether an update
+  is available, Install; see "Update (OTA)") and **Reset** (Reset accounts & settings). A user phone sees only
+  **Become admin**.
   Wi-Fi changes take effect without a restart. Rename and Reset restart the light after the answer. After a rename
   the app waits, connects again and shows the new name. After Reset the app forgets the light: unplug it, plug it in
-  again and pair again (see "Reset"). While a new firmware is not yet confirmed (see Rollback)
-  the light refuses Wi-Fi changes, Rename and Reset ("busy"), so nothing restarts an unconfirmed image. The user
+  again and pair again (see "Reset"). While a new firmware is not yet confirmed (see Rollback), and while an update
+  runs (from the app or the web page), the light refuses Wi-Fi changes, Rename and Reset ("busy"), so nothing
+  restarts an unconfirmed image or cuts an update short. The user
   password needs an admin password first ("Set the admin password first").
   **Forget all phones** forgets this phone too: the app removes the light from its list. Without an admin password
   there is then no admin until the next pairing (the first phone paired again becomes the admin phone).
-  The firmware update stays on the web page (Admin area → "Firmware update").
 - Admin area → "Phones" on the web page offers the same: number of phones, **Open pairing** (5 min), **Forget all
   phones**. Forgotten phones must pair again. "Reset accounts & settings" and the factory reset forget all phones as
   well.
@@ -163,7 +182,7 @@ or in the setup hotspot) cannot be reached through a gateway, and a new phone ca
   message is exactly an OLP1 message as over Bluetooth (`0x01` plain or `0x02` sealed), with no extra header. A length
   of 0 or above 4096, or the end of the stream in the middle of a message, closes the connection.
 - **When:** only in station mode (saved Wi-Fi), and only after HTTPS runs; never in the setup hotspot. The LAN link
-  never delays HTTPS, so an update is still confirmed by HTTPS alone (see Rollback). Until HTTPS runs (also in
+  never delays HTTPS, and it never confirms an update (see Rollback). Until HTTPS runs (also in
   Bluetooth-only mode) the LAN link takes no memory.
 - **Links:** at most 2 at a time; while 2 are open the light accepts no further connection (it waits unanswered).
 - **Authenticated:** a link is authenticated while it has a session whose phone sent a sealed request that passed
@@ -184,13 +203,18 @@ or in the setup hotspot) cannot be reached through a gateway, and a new phone ca
   answer `ble_only` ("Pairing works only over Bluetooth, next to the light"); the RSSI check needs the phone at the
   light. `pair.open` (admin), `auth.elevate` and every other sealed op work over a gateway link with the same roles as
   over Bluetooth.
+- **Update over Bluetooth only:** `fw.begin`, `fw.chunk` and `fw.end` over a gateway link answer `ble_only`
+  ("Updating over Bluetooth works only next to the light"). `fw.status`, `fw.fetch` (the light downloads the update
+  over its own Wi-Fi) and `fw.cancel` work over a gateway link.
 - **Not affected:** boot modes, the hotspot, the 60 s Bluetooth check, the OTA confirmation and the "busy" rules of an
-  unconfirmed update stay as they are; a gateway link does not count as a Bluetooth request.
+  unconfirmed update stay as they are; a gateway link does not count as a Bluetooth request, so it never confirms a
+  new firmware.
 - **mDNS:** the service `_outdoor-light._tcp` carries TXT `olp=4280`; a light without it has no LAN link. The TXT is
   published as soon as the light has an IP, a few seconds before the port listens: a gateway may get `unreachable`
   for a few seconds after the light starts.
-- **Sockets:** HTTPS 8 (6 connections, listener, control), redirect 5, LAN 3 (listener, 2 links) = 16 of 20
-  (`CONFIG_LWIP_MAX_SOCKETS`); mDNS and SNTP use none.
+- **Sockets:** HTTPS 8 (6 connections, listener, control), redirect 5, LAN 3 (listener, 2 links), firmware download
+  1 (only while the light downloads an update, see "Update (OTA)") = 17 of 20 (`CONFIG_LWIP_MAX_SOCKETS`); mDNS and
+  SNTP use none.
 - Check from a PC on the same network: `python tools/lan_probe.py <host>` (see Tests).
 
 ## Matrix
@@ -240,7 +264,7 @@ again.
   logins, paired phones, name, certificate and the saved light. Wi-Fi stays. The light restarts; the app removes it
   from its list. Afterwards **unplug the light and plug it in again** (that opens the pairing window), then pair a
   phone (the first one becomes the admin phone), or set an admin password on the web page within the first 30
-  minutes. The app refuses it while a new firmware is not yet confirmed.
+  minutes. The app refuses it while a new firmware is not yet confirmed or while an update runs.
 - **Reset Wi-Fi** (Admin area): erases the Wi-Fi and restarts; the light then runs on Bluetooth only, set a new Wi-Fi
   in the app. An admin phone can do the same without a restart: Settings → Wi-Fi → **Forget Wi-Fi**.
 - **Factory reset without the website**: plug in, unplug again within 5 s – do that four times. Leave it plugged in
@@ -249,19 +273,61 @@ again.
 
 ## Update (OTA)
 
-Admin area → "Firmware update" → upload `build/OutdoorLight.bin`. Only images with the project name `OutdoorLight`
-are accepted; the checksum is checked before switching. The light restarts afterwards.
-If a rejected upload ends with "Connection lost", the file was wrong.
+**From the PC (web page):** Admin area → "Firmware update" → upload `build/OutdoorLight.bin`. Only images with the
+project name `OutdoorLight` are accepted; the checksum is checked before switching. The light restarts afterwards.
+If a rejected upload ends with "Connection lost", the file was wrong. A local, unsigned build is accepted.
+
+**From the app** (admin phone: Settings → **Firmware**, between Diagnostics and Reset):
+
+- The card shows the running version (`r<seq>-<sha7>`, with "not confirmed yet" while the light still checks a new
+  image, see Rollback) and compares it with the newest published firmware (the manifest `fw/outdoor-light.json` on
+  the app's GitHub Pages site): "Update rN available", "Up to date" or "Could not check for updates". Nothing installs by itself:
+  only **Install** starts an update (never at boot, never in the background).
+- **Signed images only.** CI signs every published image with ECDSA P-256 over SHA-256; the private key exists only
+  as the GitHub secret `FW_SIGNING_KEY`, the public key is compiled into the firmware (`main/fw_key.c`). The signed
+  message is `"OLFW1\n" + project + "\n" + seq + "\n" + version + "\n" + size + "\n" + sha256hex + "\n"` (decimal
+  numbers, `sha256hex` = 64 lowercase hex digits over the exact `.bin`); the manifest is
+  `{"fw":1,"project":"OutdoorLight","seq":N,"version":"rN-<sha7>","size":S,"sha256":"…","sig":"<base64url r‖s>"}`
+  and the image `fw/OutdoorLight-rN.bin`. The light checks the signature, the project name, that `version` is
+  `r<seq>-<sha7>` with the same seq, the size (at most the update slot, 3.75 MB) and installs only a **higher seq**
+  than its own (no downgrade, no reinstall of the same seq; a local build counts as seq 0). After writing it reads
+  the slot back and compares its SHA-256 with the signed one before it switches; a mismatch leaves the boot partition
+  unchanged ("bad_signature"). If this firmware cannot check signatures at all (the built-in key or ECDSA in the
+  build is broken), it answers `no_verify` and installs nothing; then only the web upload helps.
+- **With Wi-Fi** (directly or through a gateway): the light downloads the manifest and the image itself over HTTPS
+  from `CONFIG_OUTDOOR_LIGHT_FW_URL` (menuconfig, default `https://agradinger.github.io/smarthome/fw/`, the server
+  certificate checked against the built-in certificate bundle); the address never comes from the request. The light
+  does not follow redirects: the address must answer both files with 200 directly (a Pages custom domain that
+  redirects from github.io breaks it; then set the final address). Only after
+  HTTPS runs, so it never delays HTTPS. The app shows the progress (settings event `fw`, at most every 10 %); the light
+  restarts into the new version about 2 s after the image is checked. `fw.cancel` stops the download after the
+  piece in flight: up to 15 s (the HTTP timeout) until the status shows it.
+- **Without Wi-Fi, or if the download fails** (direct Bluetooth only, next to the light): the app warns that it takes a while and offers
+  **Cancel**; on **Update over Bluetooth** it reads the manifest again (`no-store`, never a stale one), downloads the
+  image itself and sends it in pieces of 2880 bytes, one at
+  a time. About 3 to 5 minutes for 1.5 MB (an estimate, to be measured). If the connection drops, the app connects
+  again once and continues where the light stopped (the light keeps the piece offset per phone). Over a gateway link
+  it answers `ble_only`. A transfer without a piece for 2 minutes is aborted. Keep the light plugged in: unplugging it
+  aborts the update, and 5 quick power cycles are a factory reset.
+- **One update at a time:** while an app update runs, a second one answers `busy` and the web upload 409; while the
+  web upload runs, the app's answer `busy`. While a new firmware is not yet confirmed, or a restart is pending, the
+  light refuses `fw.fetch` and `fw.begin` ("busy"). While an update runs it refuses Wi-Fi changes, Rename and Reset
+  ("busy").
+- Nothing of it is saved (RAM only, no new NVS data): a restart ends a running transfer, the old firmware stays.
+  Neither the image, op arguments nor keys are logged.
 
 ## Rollback
 
-A new firmware confirms itself only if the light started **and** HTTPS runs within 5 minutes (IP and server; the
-setup hotspot and Bluetooth-only mode do not count). Otherwise the old firmware runs again automatically; also after
-a crash or a power cut before the confirmation. The light is built in without USB, so the web update is the only way
-to install a fix: an image must prove that HTTPS works before it is kept. Only HTTPS confirms an update, a Bluetooth
-connection or a gateway link does not. A failed Bluetooth start does not stop Wi-Fi and HTTPS (it is only logged). Install updates at
-home: the light confirms the update as soon as HTTPS runs (usually within 30 seconds), so once its web page loads
-again, the update is kept. Until then the app cannot change or forget the Wi-Fi, rename or reset the light ("busy").
+A new firmware confirms itself only if the light started **and**, within 5 minutes, either HTTPS runs (IP and
+server; the setup hotspot and Bluetooth-only mode do not count) or a paired phone's sealed request arrives over
+**direct Bluetooth** (tag, counter and phone checked; the app sends one as soon as it connects again after the
+update). A gateway link does not count. Otherwise the old firmware runs again automatically; also after a crash or a
+power cut before the confirmation. The light is built in without USB, so an image must prove that a way to install
+the next fix still works (the web update over HTTPS, or the app over Bluetooth) before it is kept. A failed Bluetooth
+start does not stop Wi-Fi and HTTPS (it is only logged). The light confirms the update as soon as HTTPS runs (usually
+within 30 seconds) or the app is connected again next to it, so once its web page or the app's light screen loads
+again, the update is kept. Until then the app cannot update again, change or forget the Wi-Fi, rename or reset the
+light ("busy").
 
 ## Diagnostics
 

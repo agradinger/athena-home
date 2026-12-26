@@ -811,8 +811,7 @@ CONFIG_SECURE_ROM_DL_MODE_ENABLED=y
 #
 # Application manager
 #
-# default:
-CONFIG_APP_COMPILE_TIME_DATE=y
+# CONFIG_APP_COMPILE_TIME_DATE is not set
 # default:
 # CONFIG_APP_EXCLUDE_PROJECT_VER_VAR is not set
 # default:
@@ -1014,6 +1013,8 @@ CONFIG_OUTDOOR_LIGHT_PAIR_WINDOW_MIN=5
 CONFIG_OUTDOOR_LIGHT_PAIR_RUNS=3
 # default:
 CONFIG_OUTDOOR_LIGHT_PAIR_MIN_RSSI=-75
+# default:
+CONFIG_OUTDOOR_LIGHT_FW_URL="https://agradinger.github.io/smarthome/fw/"
 # end of Outdoor Light
 
 #
@@ -1821,6 +1822,25 @@ CONFIG_ESP_GDBSTUB_SUPPORT_TASKS=y
 # default:
 CONFIG_ESP_GDBSTUB_MAX_TASKS=32
 # end of GDB Stub
+
+#
+# ESP HTTP client
+#
+# default:
+CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
+# default:
+# CONFIG_ESP_HTTP_CLIENT_ENABLE_BASIC_AUTH is not set
+# default:
+# CONFIG_ESP_HTTP_CLIENT_ENABLE_DIGEST_AUTH is not set
+# default:
+# CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT is not set
+# default:
+# CONFIG_ESP_HTTP_CLIENT_ENABLE_GET_CONTENT_RANGE is not set
+# default:
+CONFIG_ESP_HTTP_CLIENT_EVENT_POST_TIMEOUT=2000
+# default:
+# CONFIG_ESP_HTTP_CLIENT_SAVE_RESPONSE_HEADERS is not set
+# end of ESP HTTP client
 
 #
 # HTTP Server
@@ -3649,6 +3669,22 @@ CONFIG_SPI_FLASH_SUPPORT_MXIC_OPI_CHIP=y
 # default:
 CONFIG_SPI_FLASH_ENABLE_ENCRYPTED_READ_WRITE=y
 # end of SPI Flash driver
+
+#
+# TCP Transport
+#
+
+#
+# Websocket
+#
+# default:
+CONFIG_WS_TRANSPORT=y
+# default:
+CONFIG_WS_BUFFER_SIZE=1024
+# default:
+# CONFIG_WS_DYNAMIC_BUFFER is not set
+# end of Websocket
+# end of TCP Transport
 
 #
 # Virtual file system

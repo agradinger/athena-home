@@ -86,7 +86,8 @@ void app_main(void)
 
     const bool pending = ota_pending_verify();
     if (pending) {
-        ESP_LOGW(TAG, "new firmware: confirmed by HTTPS (light working), else rollback in 5 min");
+        ESP_LOGW(TAG, "new firmware: confirmed by HTTPS or a paired phone over Bluetooth (light working), else "
+                      "rollback in 5 min");
     }
 
     err = hub_init();
@@ -160,12 +161,13 @@ void app_main(void)
 
     if (pending) {
         /*
-         * Self-test of a new image: the light started AND HTTPS runs (normal mode; the setup page does not count).
-         * The device is built in, with no USB: web OTA is the only way to install a fix, so an image must prove that
-         * HTTPS works before it is kept. A paired phone alone does not confirm it until updates over Bluetooth exist
-         * (stage C). A failed Bluetooth start was handled above and does not block HTTPS; a crash anywhere restarts
-         * the unconfirmed image, and the bootloader then rolls back. If the light failed, the image is never
-         * confirmed, but HTTPS and the web log stay reachable for the 5 minutes.
+         * Self-test of a new image: the light started AND either HTTPS runs (normal mode; the setup page does not
+         * count) or a paired phone's sealed request came over direct Bluetooth (ble_had_authenticated_request(); a
+         * gateway link never counts). The device is built in, with no USB: the web update and the app's update over
+         * Bluetooth are the only ways to install a fix, so an image must prove that one of them works before it is
+         * kept. A failed Bluetooth start was handled above and does not block HTTPS; a crash anywhere restarts the
+         * unconfirmed image, and the bootloader then rolls back. If the light failed, the image is never confirmed,
+         * but HTTPS, Bluetooth and the web log stay reachable for the 5 minutes.
          */
         if (!light_ok) {
             ESP_LOGE(TAG, "new firmware: the light did not start, it will roll back in 5 min");
@@ -175,6 +177,8 @@ void app_main(void)
         while (by == NULL && esp_timer_get_time() / 1000 - start_ms < ROLLBACK_TIMEOUT_MS) {
             if (light_ok && !net_in_setup() && web_is_running()) {
                 by = "HTTPS";
+            } else if (light_ok && ble_had_authenticated_request()) {
+                by = "Bluetooth";
             } else {
                 vTaskDelay(pdMS_TO_TICKS(ROLLBACK_POLL_MS));
             }
@@ -184,7 +188,7 @@ void app_main(void)
             ESP_LOGI(TAG, "firmware confirmed by %s: %s", by, esp_err_to_name(err));
         } else {
             ESP_LOGE(TAG, "%s within 5 min: rolling back",
-                     light_ok ? "no HTTPS" : "light not working");
+                     light_ok ? "no HTTPS and no paired phone over Bluetooth" : "light not working");
             esp_ota_mark_app_invalid_rollback_and_reboot();
         }
     }

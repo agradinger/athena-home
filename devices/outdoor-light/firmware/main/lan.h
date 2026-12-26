@@ -18,7 +18,8 @@
  *   closed. So only a paired phone can make the worker wait, and only once per session.
  *
  * Sockets (CONFIG_LWIP_MAX_SOCKETS 20, unchanged): HTTPS 6 + listener + control = 8, redirect 3 + 2 = 5, LAN
- * listener + 2 links = 3: 16 of 20 (a connection waiting in the backlog holds one more netconn). mDNS and SNTP use raw
+ * listener + 2 links = 3, firmware download 1 (only while fw.fetch runs, fw.c): 17 of 20 (a connection waiting in
+ * the backlog holds one more netconn). mDNS and SNTP use raw
  * PCBs. Nothing of a message is logged, only sizes and errors.
  */
 #pragma once
