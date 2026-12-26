@@ -26,7 +26,10 @@ RSSI, firmware download address): `idf.py menuconfig` → "Outdoor Light".
 touched them. A local build keeps the `git describe` version and counts as **seq 0**, so the light accepts any
 published image after it (see "Update (OTA)"). The image carries no build date or time
 (`CONFIG_APP_COMPILE_TIME_DATE` off in `sdkconfig.defaults`): the same inputs give the same image, so a later deploy
-of the same seq publishes the same sha256 and a manifest a phone already holds stays valid.
+of the same seq publishes the same sha256 and a manifest a phone already holds stays valid. CI builds only when the
+version changed: if the published manifest (`fw/outdoor-light.json` at the `CONFIG_OUTDOOR_LIGHT_FW_URL` default)
+already has this version and it and its image verify against `main/fw_key.c`, the deploy carries them over unchanged
+(no build, no signing); otherwise, or if the download or the check fails, it builds and signs.
 
 Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `sdkconfig.old`, `dependencies.lock`,
 `test_apps/host/build/`. The icons are made by `python tools/make_icons.py` (standard library only).

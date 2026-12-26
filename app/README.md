@@ -141,8 +141,11 @@ that touches `app/`, the firmware inputs (see the [firmware README](../devices/o
 or `shared/components/`. **One-time manual step:** in the repository, *Settings → Pages → Source:
 GitHub Actions*. Each deploy stamps `sw.js` with the commit, so open apps show "Update available".
 
-The same deploy publishes the light's firmware under `fw/` (not precached by `sw.js`): the job `firmware` builds it
-in `espressif/idf:v6.0.1` with the version `r<seq>-<sha7>`, the job `sign` signs it with the repository secret
+The same deploy publishes the light's firmware under `fw/` (not precached by `sw.js`; Pages replaces the whole site,
+so every deploy carries it). The job `plan` computes the version `r<seq>-<sha7>`; if the published manifest already
+has it and the manifest and image verify against `main/fw_key.c`, they go into the site as they are, and `firmware`
+and `sign` are skipped (no build, the secret is not used). Otherwise, or if the download or the check fails, the job
+`firmware` builds it in `espressif/idf:v6.0.1` with that version, the job `sign` signs it with the repository secret
 `FW_SIGNING_KEY` (written to a temporary file without echo, deleted right after) using
 `devices/outdoor-light/firmware/tools/fw_manifest.py` and checks the result against the public key in
 `main/fw_key.c`; then `fw/outdoor-light.json` (manifest) and `fw/OutdoorLight-rN.bin` (image) go into the site. A

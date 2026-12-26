@@ -41,20 +41,18 @@ jobs:
       # the signing tool against the vectors (TEST key only)
       - run: python3 devices/outdoor-light/firmware/tools/fw_manifest.py --verify-vectors app/test/vectors/fw-sign-v1.json
 
-  # Builds the light's firmware with the version r<seq>-<sha7>: seq counts the commits that touched the firmware
-  # inputs (README "Build"), sha7 is the last of them. The whole history is needed for the count; --full-history
-  # counts every such commit, also on merged side branches, so seq only grows. The build has no date or time in it
-  # (CONFIG_APP_COMPILE_TIME_DATE off), so a rebuild of the same inputs gives the same image and sha256.
-  firmware:
-    needs: test
+  # Decides whether the firmware must be built. The version is r<seq>-<sha7>: seq counts the commits that touched the
+  # firmware inputs (README "Build"), sha7 is the last of them. The whole history is needed for the count;
+  # --full-history counts every such commit, also on merged side branches, so seq only grows. If the published
+  # manifest (Pages replaces the whole site on each deploy, so fw/ must be in every deploy) already has this version and
+  # it and its image verify against main/fw_key.c, they are passed on as they are: no build, no signing, no secret.
+  # Anything else (no manifest, another version, a failed download or check) builds and signs as usual.
+  plan:
     runs-on: ubuntu-latest
-    container: espressif/idf:v6.0.1
-    defaults:
-      run:
-        shell: bash
     outputs:
       seq: ${{ steps.version.outputs.seq }}
       version: ${{ steps.version.outputs.version }}
+      need_build: ${{ steps.live.outputs.need_build }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -62,7 +60,6 @@ jobs:
       - name: Version
         id: version
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           FW=devices/outdoor-light/firmware
           set -- "$FW/main" "$FW/components" "$FW/CMakeLists.txt" "$FW/sdkconfig" "$FW/sdkconfig.defaults" \
                  "$FW/partitions.csv" "$FW/dependencies.lock" shared/components app/ui.js
@@ -72,11 +69,73 @@ jobs:
           echo "seq=$SEQ" >> "$GITHUB_OUTPUT"
           echo "version=r$SEQ-$SHA7" >> "$GITHUB_OUTPUT"
           echo "firmware version r$SEQ-$SHA7"
+      # the address the light downloads from: the default of CONFIG_OUTDOOR_LIGHT_FW_URL (main/Kconfig.projbuild)
+      - name: Published firmware
+        id: live
+        env:
+          SEQ: ${{ steps.version.outputs.seq }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          FW=devices/outdoor-light/firmware
+          BASE=$(sed -n '/^ *config OUTDOOR_LIGHT_FW_URL$/,/^ *default /s/^ *default "\(.*\)"$/\1/p' "$FW/main/Kconfig.projbuild")
+          case "$BASE" in
+            https://*/) ;;
+            *) echo "::error::no firmware address in main/Kconfig.projbuild ($BASE)"; exit 1 ;;
+          esac
+          # every step must pass (|| return 1: errexit does not apply inside a function used as a condition)
+          reuse() {
+            rm -rf live && mkdir live || return 1
+            curl -fsS --proto '=https' --max-time 60 --retry 2 -o live/outdoor-light.json "${BASE}outdoor-light.json" || return 1
+            python3 - "$VERSION" "$SEQ" live/outdoor-light.json <<'PY' || return 1
+          import json, sys
+          m = json.load(open(sys.argv[3], encoding="utf-8"))
+          ok = m.get("project") == "OutdoorLight" and m.get("version") == sys.argv[1] and m.get("seq") == int(sys.argv[2])
+          print("published firmware: %s %s" % (m.get("project"), m.get("version")))
+          sys.exit(0 if ok else 1)
+          PY
+            curl -fsS --proto '=https' --max-time 300 --retry 2 -o "live/OutdoorLight-r$SEQ.bin" "${BASE}OutdoorLight-r$SEQ.bin" || return 1
+            # signature against the light's key, and size and SHA-256 of the image against the manifest
+            python3 "$FW/tools/fw_manifest.py" --verify "$FW/main/fw_key.c" live/outdoor-light.json \
+              --bin "live/OutdoorLight-r$SEQ.bin" || return 1
+            [ "$(ls live | wc -l)" -eq 2 ] || return 1
+          }
+          if reuse; then
+            mv live fw
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "firmware $VERSION is published and verifies: no build"
+          else
+            rm -rf live
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "firmware $VERSION is not published (or does not verify): build and sign"
+          fi
+      - if: steps.live.outputs.need_build == 'false'
+        run: ls -l fw
+      - if: steps.live.outputs.need_build == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: fw/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Builds the light's firmware with the version from plan. The build has no date or time in it
+  # (CONFIG_APP_COMPILE_TIME_DATE off), so a rebuild of the same inputs gives the same image and sha256.
+  firmware:
+    needs: [test, plan]
+    if: needs.plan.outputs.need_build == 'true'
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
       - name: Build
         working-directory: devices/outdoor-light/firmware
         env:
-          OUTDOOR_LIGHT_FW_VERSION: ${{ steps.version.outputs.version }}
+          OUTDOOR_LIGHT_FW_VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . "$IDF_PATH/export.sh" > /dev/null
           # dependencies.lock stores dns_server (from the ESP-IDF examples) as a path relative to the local ESP-IDF;
           # point it at this container's ESP-IDF, the registry versions stay pinned
@@ -95,8 +154,10 @@ jobs:
           retention-days: 1
 
   # Signs the image (ECDSA P-256) and checks the manifest against the public key the light trusts (main/fw_key.c).
+  # Runs only after a build; the secret is used in this job only.
   sign:
-    needs: firmware
+    needs: [plan, firmware]
+    if: needs.plan.outputs.need_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -107,8 +168,8 @@ jobs:
       - name: Sign
         env:
           FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
-          SEQ: ${{ needs.firmware.outputs.seq }}
-          VERSION: ${{ needs.firmware.outputs.version }}
+          SEQ: ${{ needs.plan.outputs.seq }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set +x
           if [ -z "$FW_SIGNING_KEY" ]; then echo "::error::the repository secret FW_SIGNING_KEY is not set"; exit 1; fi
@@ -123,7 +184,7 @@ jobs:
           rm -f "$KEY"
       - name: Verify against main/fw_key.c
         env:
-          SEQ: ${{ needs.firmware.outputs.seq }}
+          SEQ: ${{ needs.plan.outputs.seq }}
         run: |
           python3 devices/outdoor-light/firmware/tools/fw_manifest.py --verify devices/outdoor-light/firmware/main/fw_key.c \
             fw/outdoor-light.json --bin "fw/OutdoorLight-r$SEQ.bin"
@@ -135,8 +196,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The signed firmware comes from sign (after a build) or from plan (published and verified); never from neither.
   build:
-    needs: [test, sign]
+    needs: [test, plan, sign]
+    if: >-
+      ${{ !cancelled() && needs.test.result == 'success' && needs.plan.result == 'success' &&
+      ((needs.plan.outputs.need_build == 'true' && needs.sign.result == 'success') ||
+      (needs.plan.outputs.need_build == 'false' && needs.sign.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -155,15 +221,20 @@ jobs:
           name: firmware
           path: _site/fw
       - name: Check the firmware files
+        env:
+          SEQ: ${{ needs.plan.outputs.seq }}
         run: |
           test -s _site/fw/outdoor-light.json
-          ls _site/fw/OutdoorLight-r*.bin
+          test -s "_site/fw/OutdoorLight-r$SEQ.bin"
+          [ "$(ls _site/fw | wc -l)" -eq 2 ]
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
 
   deploy:
     needs: build
+    # explicit: a skipped sign further up would skip this job too
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
