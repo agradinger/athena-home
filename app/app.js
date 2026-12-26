@@ -1,12 +1,12 @@
 // App shell: views, pairing flow and the light screen. Bluetooth details live in lib/ble.js,
 // the protocol in lib/client.js, the controls in ui.js (window.OLUI).
 
-import { bleSupported, chooseGateway, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, waitForAdvertisement } from "./lib/ble.js";
+import { bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, rssiOf, waitForAdvertisement, watchAll, watchingWorks } from "./lib/ble.js";
 import { GATEWAY_SETTINGS, gatewayRequester } from "./lib/gateway.js";
 import { PAIR_TIMEOUT_MS, PairingRun } from "./lib/pairing.js";
 import { layout } from "./lib/patterns.js";
-import { GATEWAY_ADVERT_WAIT_MS, Router, routeThrough } from "./lib/route.js";
-import { deleteGateway, deleteLight, listGateways, listLights, putGateway, putLight } from "./lib/store.js";
+import { GATEWAY_ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "./lib/route.js";
+import { LEGACY, adoptGateway, deleteGateway, deleteLight, gatewaysToDrop, listGateways, listLights, putLight } from "./lib/store.js";
 
 const OLUI = window.OLUI;
 const $ = (id) => document.getElementById(id);
@@ -53,8 +53,13 @@ const errText = (e) =>
 const RESTART_WAIT_MS = 20000; // a reply with restart: true, then reconnect
 const roleName = (light) => (light.role === "admin" ? "Admin" : "User");
 const subText = (light, via) => roleName(light) + (via ? " · via gateway" : " · Bluetooth");
-// direct or via a gateway; remembers for the page session which gateway worked
-const router = new Router({ find: findLight, waitForAdvertisement, connect });
+// direct or via a gateway, by signal strength; remembers for the page session which gateway worked
+const router = new Router({ find: findLight, waitForAdvertisement, connect, rssiOf });
+const HOME_WATCH_MS = 5000; // the home list watches the advertisements this long
+const HOME_REFRESH_MS = 15000; // and looks again at most this often
+const SNAPSHOT_TRIES = 2; // gateways asked for gateway.lan, one after the other
+// "unknown": the browser does not watch advertisements here, so nothing is known: the role only, as before
+const REACH = { ble: "Bluetooth", gateway: "via gateway", none: "not found right now", checking: "…", unknown: "" };
 
 let client = null; // connected Client
 let current = null; // the stored light on the light screen
@@ -65,6 +70,10 @@ let sender = null;
 let pairRun = null;
 let pairTick = null;
 let flowId = 0; // increases whenever the user leaves a flow; stale async steps check it
+let lan = null; // the last gateway.lan answer of this page session: {at, lights, gateways} (homeList: 2 min)
+let homeAt = 0; // when the home list last looked for the devices
+let homeRun = null; // the running home refresh: {flow, ctrl}
+let homeLost = false; // devices are stored, but the browser handed out none of them: show Reconnect
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -92,6 +101,7 @@ function busy(text, action, label) {
 
 function hangUp() {
   current = null;
+  if (homeRun) { homeRun.ctrl.abort(); homeRun = null; }
   if (ui) { ui.destroy(); ui = null; }
   if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
   if (gatewayUi) { gatewayUi.destroy(); gatewayUi = null; }
@@ -104,8 +114,9 @@ function hangUp() {
   }
 }
 
-// Ends whatever runs (pairing, connection) and shows the list.
-async function goHome(message, isErr) {
+// Ends whatever runs (pairing, connection) and shows the list. opts.fresh: the list was looked up just now (no new
+// search).
+async function goHome(message, isErr, opts = {}) {
   flowId++;
   stopPairing();
   hangUp();
@@ -113,68 +124,243 @@ async function goHome(message, isErr) {
   const flow = flowId;
   $("home_msg").textContent = "";
   showView("home");
+  if (opts.fresh) homeAt = Date.now();
+  await refreshHome(flow);
+}
+
+// The home list (lib/route.js homeList): render from the store at once, then, at most every HOME_REFRESH_MS, look
+// for every stored light and gateway without the chooser, drop duplicate gateways, watch the advertisements, and ask
+// one gateway for the lights and gateways on its Wi-Fi (gateway.lan). That gateway connection is never adopted (it
+// never sends the app home) and ends right after; a new flow aborts it all.
+async function refreshHome(flow) {
+  if (flow !== flowId || (homeRun && homeRun.flow === flow)) return;
   let lights = [];
+  let gateways = [];
   try {
     lights = await listLights();
   } catch (e) {
     $("home_msg").textContent = "Your saved lights could not be loaded: " + errText(e);
   }
-  if (flow !== flowId) return;
-  const box = $("tiles");
-  box.replaceChildren();
-  for (const l of lights.sort((a, b) => a.name.localeCompare(b.name))) {
-    const t = document.createElement("button");
-    t.type = "button";
-    t.className = "tile";
-    t.dataset.devId = l.dev_id;
-    const n = document.createElement("div");
-    n.className = "t-name";
-    n.textContent = l.name; // names come from the light: never innerHTML
-    const s = document.createElement("div");
-    s.className = "t-state";
-    s.textContent = l.role === "admin" ? "Admin" : "User";
-    t.append(n, s);
-    t.onclick = () => openLight(l);
-    box.append(t);
-  }
-  $("empty").hidden = lights.length > 0;
-  let gateways = [];
   try {
     gateways = await listGateways();
   } catch (e) {
     $("home_msg").textContent = "Your saved gateways could not be loaded: " + errText(e);
   }
   if (flow !== flowId) return;
+  if (!lights.length && !gateways.length) homeLost = false;
+  const look = Date.now() - homeAt >= HOME_REFRESH_MS && (lights.length > 0 || gateways.length > 0);
+  renderHome(lights, gateways, look, "");
+  if (!look) return;
+  const run = { flow, ctrl: new AbortController() };
+  homeRun = run;
+  const live = () => flow === flowId && homeRun === run;
+  try {
+    homeAt = Date.now();
+    setHomeStatus("Looking for your devices…");
+    const found = new Map(); // ble_id -> device
+    await Promise.all([...lights.map((l) => l.ble_id), ...gateways.map((g) => g.ble_id)].map(async (id) => {
+      const f = id ? await findLight(id) : null;
+      if (f) found.set(id, f.device);
+    }));
+    if (!live()) return;
+    homeLost = found.size === 0;
+    const drop = gatewaysToDrop(gateways, [...found.keys()]);
+    for (const id of drop) await deleteGateway(id).catch(() => {});
+    if (drop.length) gateways = gateways.filter((g) => !drop.includes(g.id));
+    if (!live()) return;
+    if (!found.size) {
+      renderHome(lights, gateways, false, ""); // the Reconnect banner shows
+      return;
+    }
+    await watchAll([...found.values()], HOME_WATCH_MS, run.ctrl.signal);
+    if (!live()) return;
+    renderHome(lights, gateways, true, "");
+    const reachable = orderGateways(gateways.filter((g) => found.has(g.ble_id)), rssiOf, null);
+    let why = "";
+    for (const g of reachable.slice(0, SNAPSHOT_TRIES)) {
+      setHomeStatus("Asking " + g.name + " which lights are on its Wi-Fi…");
+      try {
+        await snapshot(found.get(g.ble_id), g, live);
+        why = "";
+        break;
+      } catch (e) {
+        if (!live()) return;
+        why = errText(e);
+      }
+    }
+    if (!live()) return;
+    try {
+      gateways = await listGateways(); // an adopted gateway may have replaced a row
+    } catch (e) {
+      // keep the list from before
+    }
+    if (!live()) return;
+    renderHome(lights, gateways, false, why ? "The gateway could not tell which lights are on the Wi-Fi: " + why : "");
+  } finally {
+    if (homeRun === run) homeRun = null;
+  }
+}
+
+// gateway.hello and gateway.lan through one gateway; the client is never adopted and always ends here.
+async function snapshot(device, gw, live) {
+  let c = null;
+  try {
+    c = await connect(device, { profile: "gateway", connectTimeoutMs: SHORT_CONNECT_MS });
+    if (!live()) return;
+    const h = await c.gatewayHello();
+    if (!live()) return;
+    await keepGateway(device, h, gw.name);
+    const d = await c.gatewayRequest("gateway.lan", {});
+    if (!live()) return;
+    keepLan(d);
+  } finally {
+    if (c) c.disconnect();
+  }
+}
+
+// A gateway.lan answer, kept for the page session.
+function keepLan(d) {
+  lan = {
+    at: Date.now(),
+    lights: d && Array.isArray(d.lights) ? d.lights : [],
+    gateways: d && Array.isArray(d.gateways) ? d.gateways : [],
+  };
+}
+
+function setHomeStatus(text) {
+  $("home_status").textContent = text;
+  $("home_status").hidden = !text;
+}
+
+// Tiles of the home list, the gateway list and the Reconnect banner. checking: the search still runs.
+function renderHome(lights, gateways, checking, status) {
+  setHomeStatus(checking ? $("home_status").textContent : status);
+  const box = $("tiles");
+  box.replaceChildren();
+  const rows = homeList(lights, lan, rssiOf, { checking, watching: watchingWorks() });
+  for (const r of rows) {
+    const t = document.createElement("button");
+    t.type = "button";
+    t.className = r.kind === "new" ? "tile new" : "tile";
+    const n = document.createElement("div");
+    n.className = "t-name";
+    const st = document.createElement("div");
+    st.className = "t-state";
+    if (r.kind === "light") {
+      t.dataset.devId = r.light.dev_id;
+      n.textContent = r.light.name; // names come from the light: never innerHTML
+      const reach = REACH[r.reach] ? " · " + REACH[r.reach] : "";
+      st.textContent = roleName(r.light) + reach + (r.old ? " · update the light to use a gateway" : "");
+      t.onclick = () => openLight(r.light);
+    } else {
+      t.dataset.newDev = r.dev;
+      n.textContent = r.name;
+      st.textContent = "New · pair it next to the light" + (r.old ? " · update the light to use a gateway" : "");
+      t.onclick = addLight; // pairing is always direct: the chooser, next to the light
+    }
+    t.append(n, st);
+    box.append(t);
+  }
+  $("empty").hidden = rows.length > 0;
+  $("reconnect").hidden = !homeLost;
   const list = $("gateway_list");
   list.replaceChildren();
-  for (const b of gateways.sort((x, y) => x.name.localeCompare(y.name))) {
+  for (const g of [...gateways].sort((x, y) => x.name.localeCompare(y.name))) {
     const row = document.createElement("div");
     row.className = "gateway-row";
     const n = document.createElement("button");
     n.type = "button";
     n.className = "gw-name";
-    n.textContent = b.name; // the name comes from the gateway: never innerHTML
-    n.onclick = () => openGateway(b);
+    n.textContent = g.name; // the name comes from the gateway: never innerHTML
+    n.onclick = () => openGateway(g);
     const f = document.createElement("button");
     f.type = "button";
     f.className = "chip";
     f.textContent = "Forget";
-    f.onclick = () => forgetGateway(b);
+    f.onclick = () => forgetGateway(g);
     row.append(n, f);
     list.append(row);
   }
   $("gateways").hidden = gateways.length === 0;
 }
 
-/* ---------------------------------------------------------------- gateways */
-
-// A gateway is a route, not a light: the app only keeps its Bluetooth id and name (from gateway.hello).
-async function addGateway() {
+// Reconnect (home banner): the browser handed out none of the stored devices. One chooser: a gateway brings back
+// every light on its Wi-Fi (gateway.lan on the same link), a paired light gets its new Bluetooth id.
+async function reconnect() {
   let device;
   try {
-    device = await chooseGateway();
+    device = await chooseLightOrGateway();
   } catch (e) {
     if (e.name !== "NotFoundError") $("home_msg").textContent = errText(e); // NotFoundError: chooser closed
+    return;
+  }
+  const flow = ++flowId;
+  busy("Connecting…");
+  hangUp();
+  let c = null;
+  let message = "";
+  let isErr = false;
+  let fresh = false;
+  try {
+    c = await connect(device, { profile: "auto" });
+    if (flow !== flowId) return;
+    if (c.profile === "gateway") {
+      const h = await c.gatewayHello();
+      if (flow !== flowId) return;
+      const gw = await keepGateway(device, h);
+      homeLost = false;
+      try {
+        keepLan(await c.gatewayRequest("gateway.lan", {}));
+        fresh = true;
+        message = "Reconnected to " + gw.name + ".";
+      } catch (e) {
+        message = gw.name + " is back, but could not tell which lights are on its Wi-Fi: " + errText(e);
+        isErr = true;
+      }
+    } else {
+      const h = await c.hello();
+      if (flow !== flowId) return;
+      const light = (await listLights()).find((l) => h && h.dev && l.dev_id === h.dev.id);
+      if (!light) {
+        message = "This light is not paired with this phone. Hold the phone close to it and tap \"Add a light\".";
+        isErr = true;
+      } else {
+        if (light.ble_id !== device.id) {
+          forgetLight(light.ble_id);
+          light.ble_id = device.id;
+          await putLight(light);
+        }
+        homeLost = false;
+        message = "Reconnected to " + light.name + ".";
+      }
+    }
+  } catch (e) {
+    message = errText(e);
+    isErr = true;
+  } finally {
+    if (c) c.disconnect();
+  }
+  if (flow === flowId) goHome(message, isErr, { fresh });
+}
+
+/* ---------------------------------------------------------------- gateways */
+
+// Every gateway.hello goes through here: the gateway is kept once, by its id (old firmware without id: by its
+// Bluetooth id), replacing an older row of the same gateway. Resolves with the stored row {id, ble_id, name}.
+function keepGateway(device, hello, fallbackName) {
+  const name = hello && typeof hello.name === "string" && hello.name ? hello.name : fallbackName || device.name || "Gateway";
+  const id = hello && typeof hello.id === "string" && /^[0-9a-f]{12}$/.test(hello.id) ? hello.id : LEGACY + device.id;
+  return adoptGateway({ id, ble_id: device.id, name });
+}
+
+// A gateway is a route, not a light: the app only keeps its id, Bluetooth id and name (from gateway.hello).
+// choose: the chooser to use (a peer's Add offers only that gateway).
+async function addGateway(choose = chooseGateway) {
+  let device;
+  try {
+    device = await choose();
+  } catch (e) {
+    if (e.name !== "NotFoundError") toast(errText(e), true); // NotFoundError: chooser closed
     return;
   }
   const flow = ++flowId;
@@ -184,8 +370,7 @@ async function addGateway() {
     c = await connectTo(device, flow, { profile: "gateway" });
     const h = await c.gatewayHello();
     if (flow !== flowId) return;
-    const gw = { ble_id: device.id, name: typeof h.name === "string" && h.name ? h.name : device.name || "Gateway" };
-    await putGateway(gw);
+    const gw = await keepGateway(device, h);
     if (flow !== flowId) return;
     if (h.wifi === "connected") {
       goHome("Added " + gw.name);
@@ -236,16 +421,12 @@ async function connectGateway(device, gw, flow) {
     const h = await c.gatewayHello();
     if (flow !== flowId) return;
     let shown = gw;
-    const name = typeof h.name === "string" && h.name ? h.name : gw.name;
-    if (device.id !== gw.ble_id || name !== gw.name) {
-      shown = { ble_id: device.id, name }; // picked in the chooser, or renamed
-      try {
-        await putGateway(shown);
-      } catch (e) {
-        toast("The gateway could not be saved on this phone: " + errText(e), true);
-      }
-      if (flow !== flowId) return;
+    try {
+      shown = await keepGateway(device, h, gw.name); // picked in the chooser, renamed, or a legacy row merged
+    } catch (e) {
+      toast("The gateway could not be saved on this phone: " + errText(e), true);
     }
+    if (flow !== flowId) return;
     showGateway(c, shown, h);
   } catch (e) {
     if (flow === flowId) goHome(errText(e), true);
@@ -257,6 +438,8 @@ function showGateway(c, gw, hello) {
   if (gatewayUi) { gatewayUi.destroy(); gatewayUi = null; }
   $("gateway_title").textContent = gw.name;
   $("gateway_sub").textContent = "Gateway · Bluetooth";
+  $("gateway_peers").replaceChildren();
+  $("gateway_peers").hidden = true;
   showView("gateway");
   let card = null;
   const request = gatewayRequester(c, { hello, onStatus: () => { if (card) card.refresh(["gw_status"]); } });
@@ -270,7 +453,46 @@ function showGateway(c, gw, hello) {
     });
   } catch (e) {
     goHome("The gateway card could not be shown. The app may need an update.", true);
+    return;
   }
+  if (hello && hello.wifi === "connected") showPeers(c, gw, flowId);
+}
+
+// "On your Wi-Fi: <name> [Add]" for the other gateways this gateway sees that this phone does not keep.
+async function showPeers(c, gw, flow) {
+  let d;
+  try {
+    d = await c.gatewayRequest("gateway.lan", {});
+  } catch (e) {
+    return; // the card works without it
+  }
+  if (flow !== flowId || client !== c) return;
+  keepLan(d);
+  let stored = [];
+  try {
+    stored = await listGateways();
+  } catch (e) {
+    return;
+  }
+  if (flow !== flowId || client !== c) return;
+  const known = new Set(stored.map((g) => g.id));
+  const box = $("gateway_peers");
+  box.replaceChildren();
+  for (const p of lan.gateways) {
+    if (!p || typeof p.id !== "string" || typeof p.name !== "string" || !p.name || known.has(p.id) || p.id === gw.id) continue;
+    const row = document.createElement("div");
+    row.className = "gateway-row";
+    const n = document.createElement("span");
+    n.textContent = "On your Wi-Fi: " + p.name; // from mDNS: never innerHTML
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "chip";
+    add.textContent = "Add";
+    add.onclick = () => addGateway(() => chooseGatewayNamed(p.name));
+    row.append(n, add);
+    box.append(row);
+  }
+  box.hidden = box.children.length === 0;
 }
 
 // "Forget gateway" on its card (asked there already).
@@ -278,9 +500,9 @@ async function forgetGatewayHere(gw) {
   flowId++;
   hangUp();
   try {
-    await deleteGateway(gw.ble_id);
+    await deleteGateway(gw.id);
     forgetLight(gw.ble_id);
-    router.forgetGateway(gw.ble_id);
+    router.forgetGateway(gw.id);
   } catch (e) {
     goHome(errText(e), true);
     return;
@@ -288,13 +510,13 @@ async function forgetGatewayHere(gw) {
   goHome("Forgot " + gw.name);
 }
 
-async function forgetGateway(b) {
-  if (!confirm("Forget " + b.name + " on this phone?")) return;
+async function forgetGateway(g) {
+  if (!confirm("Forget " + g.name + " on this phone?")) return;
   try {
-    await deleteGateway(b.ble_id);
-    forgetLight(b.ble_id);
-    router.forgetGateway(b.ble_id);
-    goHome("Forgot " + b.name);
+    await deleteGateway(g.id);
+    forgetLight(g.ble_id);
+    router.forgetGateway(g.id);
+    goHome("Forgot " + g.name);
   } catch (e) {
     toast(errText(e), true);
   }
@@ -485,13 +707,13 @@ async function chooseAndOpen(light, withGateways) {
       return;
     }
     // a gateway picked here is kept like one added with "Add a gateway"
-    const gateway = { ble_id: device.id, name: typeof hello.name === "string" && hello.name ? hello.name : device.name || "Gateway" };
+    let gateway = { id: LEGACY + device.id, ble_id: device.id, name: typeof hello.name === "string" && hello.name ? hello.name : device.name || "Gateway" };
     try {
-      await putGateway(gateway);
+      gateway = await keepGateway(device, hello);
     } catch (e) {
       toast("The gateway could not be saved on this phone: " + errText(e), true);
     }
-    router.remember(light.dev_id, gateway.ble_id);
+    router.remember(light.dev_id, gateway.id);
     adopt(c);
     await openSession(c, light, undefined, gateway);
   } catch (e) {
@@ -633,7 +855,12 @@ $("light_forget").onclick = async () => {
   }
 };
 $("add_btn").onclick = addLight;
-$("add_gateway_btn").onclick = addGateway;
+$("add_gateway_btn").onclick = () => addGateway();
+$("reconnect_btn").onclick = reconnect;
+// back in front while the home list shows: look again (at most every HOME_REFRESH_MS)
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !document.querySelector('section[data-view="home"]').hidden) refreshHome(flowId);
+});
 $("busy_cancel").onclick = () => goHome();
 
 /* ---------------------------------------------------------------- updates (service worker) */

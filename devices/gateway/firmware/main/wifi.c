@@ -25,7 +25,7 @@
 #define SCAN_TRIES 4        /* the scan fails while a connect attempt runs: try again */
 #define SCAN_RETRY_MS 700u
 
-static const char *TAG = "wifi";
+static const char *TAG = "gw_wifi"; /* not "wifi": that tag belongs to the driver, which is held at WARN */
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED; /* everything below: console, event and timer task */
 static bool s_saved;
@@ -37,7 +37,11 @@ static esp_timer_handle_t s_retry_timer;
 static esp_netif_t *s_netif;
 static bool s_leaving; /* wifi_set left a connected network: its WIFI_REASON_ASSOC_LEAVE event is ours */
 static const char *s_error; /* the last connect attempt failed: "auth", "no_ap" or "failed"; NULL else */
-static SemaphoreHandle_t s_scan_lock; /* one scan at a time */
+static SemaphoreHandle_t s_scan_lock; /* one scan at a time; guards the last list below */
+static gw_ap_t s_last_aps[SCAN_RECORDS]; /* the last scan's list, cleaned (gw_scan_prepare) */
+static size_t s_last_n;
+static int64_t s_last_ms;
+static bool s_have_last;
 
 static void wipe(void *p, size_t n)
 {
@@ -288,7 +292,7 @@ esp_err_t gw_wifi_set(const char *ssid, const char *password)
         ESP_LOGE(TAG, "config: %s", esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "network saved: \"%s\"%s", ssid, password[0] != '\0' ? "" : " (open)");
+    ESP_LOGI(TAG, "network saved%s", password[0] != '\0' ? "" : " (open)"); /* no SSID in the log */
     taskENTER_CRITICAL(&s_mux);
     s_retry_ms = RETRY_FIRST_MS; /* a disconnect event of a connect attempt still running may have taken a step */
     taskEXIT_CRITICAL(&s_mux);
@@ -299,18 +303,7 @@ esp_err_t gw_wifi_set(const char *ssid, const char *password)
 esp_err_t gw_wifi_forget(void)
 {
     ESP_RETURN_ON_FALSE(s_retry_timer != NULL, ESP_ERR_INVALID_STATE, TAG, "not started");
-    taskENTER_CRITICAL(&s_mux);
-    s_saved = false;
-    s_ssid[0] = '\0';
-    s_state = GW_WIFI_NONE;
-    s_ip.addr = 0;
-    s_error = NULL;
-    s_retry_ms = RETRY_FIRST_MS;
-    taskEXIT_CRITICAL(&s_mux);
-    (void)esp_timer_stop(s_retry_timer);
-    (void)esp_wifi_disconnect();
-    (void)apply_config("", "");
-
+    /* NVS first: if the erase fails, the gateway stays on its network (the state is unchanged) */
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (err == ESP_OK) {
@@ -327,6 +320,18 @@ esp_err_t gw_wifi_forget(void)
         err = ESP_OK; /* nothing was ever saved */
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs erase");
+
+    taskENTER_CRITICAL(&s_mux);
+    s_saved = false;
+    s_ssid[0] = '\0';
+    s_state = GW_WIFI_NONE;
+    s_ip.addr = 0;
+    s_error = NULL;
+    s_retry_ms = RETRY_FIRST_MS;
+    taskEXIT_CRITICAL(&s_mux);
+    (void)esp_timer_stop(s_retry_timer);
+    (void)esp_wifi_disconnect();
+    (void)apply_config("", "");
     ESP_LOGI(TAG, "network forgotten");
     return ESP_OK;
 }
@@ -348,6 +353,13 @@ esp_err_t gw_wifi_scan(gw_ap_t *out, size_t max, size_t *count)
     ESP_RETURN_ON_FALSE(s_scan_lock != NULL, ESP_ERR_INVALID_STATE, TAG, "not started");
     if (xSemaphoreTake(s_scan_lock, 0) != pdTRUE) {
         return ESP_ERR_INVALID_STATE; /* another phone scans right now */
+    }
+    if (gw_scan_reuse(esp_timer_get_time() / 1000, s_last_ms, s_have_last)) {
+        *count = s_last_n < max ? s_last_n : max; /* scanned less than 10 s ago: that list again, no radio scan */
+        memcpy(out, s_last_aps, *count * sizeof(*out));
+        xSemaphoreGive(s_scan_lock);
+        ESP_LOGI(TAG, "scan: the list of %u networks from the last scan", (unsigned)*count);
+        return ESP_OK;
     }
     wifi_ap_record_t *recs = calloc(SCAN_RECORDS, sizeof(*recs));
     esp_err_t err = recs != NULL ? ESP_OK : ESP_ERR_NO_MEM;
@@ -374,6 +386,10 @@ esp_err_t gw_wifi_scan(gw_ap_t *out, size_t max, size_t *count)
             k++;
         }
         *count = gw_scan_prepare(out, k);
+        s_last_n = *count < SCAN_RECORDS ? *count : SCAN_RECORDS;
+        memcpy(s_last_aps, out, s_last_n * sizeof(*out));
+        s_last_ms = esp_timer_get_time() / 1000; /* the scan finished now */
+        s_have_last = true;
     } else {
         ESP_LOGW(TAG, "scan: %s", esp_err_to_name(err));
     }
@@ -395,6 +411,7 @@ esp_err_t gw_wifi_start(const char *hostname)
     if (hostname != NULL && esp_netif_set_hostname(s_netif, hostname) != ESP_OK) {
         ESP_LOGW(TAG, "host name not set");
     }
+    esp_log_level_set("wifi", ESP_LOG_WARN); /* the driver logs "connected with <ssid>" at INFO */
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&init), TAG, "init");
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "storage"); /* our own NVS keys only */
@@ -411,7 +428,7 @@ esp_err_t gw_wifi_start(const char *hostname)
         memcpy(s_ssid, ssid, sizeof(s_ssid));
         s_state = GW_WIFI_CONNECTING;
         taskEXIT_CRITICAL(&s_mux);
-        ESP_LOGI(TAG, "saved network: \"%s\"", ssid);
+        ESP_LOGI(TAG, "a network is saved"); /* no SSID in the log */
     } else if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGE(TAG, "saved network unreadable: %s", esp_err_to_name(err));
     } else {

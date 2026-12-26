@@ -1,11 +1,13 @@
-// IndexedDB upgrade to DB_VERSION 2 (lib/store.js) against a small in-memory IndexedDB: the saved lights survive,
-// the gateways store appears; a fresh install gets both stores.
+// IndexedDB upgrades to DB_VERSION 3 (lib/store.js) against a small in-memory IndexedDB: the saved lights survive,
+// gateways move to the store by id (old rows become legacy rows), a fresh install gets both stores; adoptGateway and
+// gatewaysToDrop merge duplicates.
 
 import test from "node:test";
 import assert from "node:assert/strict";
 
-// Just enough of IndexedDB for store.js: open with versions and onupgradeneeded, object stores with a keyPath,
-// transactions with getAll/get/put/delete and oncomplete.
+// Just enough of IndexedDB for store.js: open with versions and onupgradeneeded (with its versionchange transaction,
+// open succeeds only after it completed), object stores with a keyPath, create and delete of stores, transactions
+// with getAll/get/put/delete, request onsuccess, and oncomplete once every request has settled.
 class FakeIndexedDB {
   constructor() {
     this.dbs = new Map(); // name -> { version, stores: Map(name -> { keyPath, data: Map }) }
@@ -39,14 +41,57 @@ class FakeIndexedDB {
         return;
       }
       req.result = this.connection(db);
+      const success = () => { req.transaction = null; if (req.onsuccess) req.onsuccess(); };
       if (version > db.version) {
         const oldVersion = db.version;
         db.version = version;
+        const tx = this.transaction(db, null);
+        req.transaction = tx;
+        tx.oncomplete = success;
         if (req.onupgradeneeded) req.onupgradeneeded({ oldVersion, newVersion: version });
+        tx.start();
+      } else {
+        success();
       }
-      if (req.onsuccess) req.onsuccess();
     }, 0);
     return req;
+  }
+
+  // A transaction on the given store names (null: every store, the versionchange transaction).
+  transaction(db, names) {
+    let pending = 0;
+    let started = false;
+    const tx = { oncomplete: null };
+    const settle = () => { if (started && pending === 0) setTimeout(() => { if (pending === 0 && tx.oncomplete) { const f = tx.oncomplete; tx.oncomplete = null; f(); } }, 0); };
+    const request = (fn) => {
+      const r = { result: undefined, onsuccess: null };
+      pending++;
+      setTimeout(() => {
+        r.result = fn();
+        if (r.onsuccess) r.onsuccess();
+        pending--;
+        settle();
+      }, 0);
+      return r;
+    };
+    tx.start = () => { started = true; settle(); };
+    tx.storeOps = (n) => {
+      if (names && !names.includes(n)) throw new Error("NotFoundError: not in this transaction: " + n);
+      const st = () => {
+        const x = db.stores.get(n);
+        if (!x) throw new Error("NotFoundError: " + n);
+        return x;
+      };
+      st();
+      return {
+        getAll: () => request(() => [...st().data.values()].map((v) => structuredClone(v))),
+        get: (k) => request(() => (st().data.has(k) ? structuredClone(st().data.get(k)) : undefined)),
+        put: (v) => { const c = structuredClone(v); return request(() => { st().data.set(c[st().keyPath], c); return c[st().keyPath]; }); },
+        delete: (k) => request(() => { st().data.delete(k); }),
+      };
+    };
+    tx.objectStore = tx.storeOps;
+    return tx;
   }
 
   connection(db) {
@@ -58,23 +103,20 @@ class FakeIndexedDB {
       createObjectStore: (n, { keyPath }) => {
         if (db.stores.has(n)) throw new Error("ConstraintError");
         db.stores.set(n, { keyPath, data: new Map() });
+        const tx = this.transaction(db, null);
+        tx.start();
+        return tx.storeOps(n);
+      },
+      deleteObjectStore: (n) => {
+        if (!db.stores.has(n)) throw new Error("NotFoundError: " + n);
+        db.stores.delete(n);
       },
       transaction: (n) => {
         if (conn.closed) throw new Error("InvalidStateError: connection closed");
-        const st = db.stores.get(n);
-        if (!st) throw new Error("NotFoundError: " + n);
-        const tx = {};
-        const done = (result) => {
-          const r = { result };
-          setTimeout(() => tx.oncomplete && tx.oncomplete(), 0);
-          return r;
-        };
-        tx.objectStore = () => ({
-          getAll: () => done([...st.data.values()].map((v) => structuredClone(v))),
-          get: (k) => done(st.data.has(k) ? structuredClone(st.data.get(k)) : undefined),
-          put: (v) => { st.data.set(v[st.keyPath], structuredClone(v)); return done(v[st.keyPath]); },
-          delete: (k) => { st.data.delete(k); return done(undefined); },
-        });
+        const names = Array.isArray(n) ? n : [n];
+        for (const x of names) if (!db.stores.has(x)) throw new Error("NotFoundError: " + x);
+        const tx = this.transaction(db, names);
+        setTimeout(() => tx.start(), 0); // requests are made synchronously after transaction()
         return tx;
       },
     };
@@ -86,37 +128,108 @@ class FakeIndexedDB {
 // structuredClone cannot copy a real CryptoKey into the fake; a stand-in with extractable: false is enough here.
 const LIGHT = { dev_id: "3c84279a1f60", name: "Balcony", ble_id: "light-ble", phone_id: "0011223344556677", key: { extractable: false }, role: "admin" };
 
-test("store: an upgrade from version 1 keeps the lights and adds the gateways", async () => {
+const GW = (id, ble_id, name) => ({ id, ble_id, name });
+const byId = (rows) => [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
+
+test("store: an upgrade from version 1 keeps the lights and adds the gateways by id", async () => {
   const idb = new FakeIndexedDB();
   idb.seed("outdoor-light-app", 1, { lights: { keyPath: "dev_id", rows: [LIGHT] } });
   globalThis.indexedDB = idb;
-  const store = await import("../lib/store.js?upgrade");
+  const store = await import("../lib/store.js?upgrade1");
   assert.deepEqual(await store.listLights(), [LIGHT]);
   assert.deepEqual(await store.listGateways(), []);
-  assert.equal(idb.dbs.get("outdoor-light-app").version, 2);
-
-  await store.putGateway({ ble_id: "gateway-1", name: "Athena Gateway 0A1B", extra: "dropped" });
-  assert.deepEqual(await store.listGateways(), [{ ble_id: "gateway-1", name: "Athena Gateway 0A1B" }]);
-  assert.throws(() => store.putGateway({ ble_id: "gateway-2" }), TypeError);
-  assert.throws(() => store.putGateway({ ble_id: "", name: "x" }), TypeError);
-  await store.deleteGateway("gateway-1");
-  assert.deepEqual(await store.listGateways(), []);
-  assert.deepEqual(await store.listLights(), [LIGHT], "lights untouched");
+  assert.equal(idb.dbs.get("outdoor-light-app").version, 3);
+  assert.equal(idb.dbs.get("outdoor-light-app").stores.get("gateways").keyPath, "id");
 });
 
-test("store: a fresh install gets both stores", async () => {
+test("store: an upgrade from version 2 turns each gateway into a legacy row (same names stay two rows)", async () => {
+  const idb = new FakeIndexedDB();
+  idb.seed("outdoor-light-app", 2, {
+    lights: { keyPath: "dev_id", rows: [LIGHT] },
+    gateways: { keyPath: "ble_id", rows: [{ ble_id: "ble-a", name: "Athena Gateway 0A1B" }, { ble_id: "ble-b", name: "Athena Gateway 0A1B" }] },
+  });
+  globalThis.indexedDB = idb;
+  const store = await import("../lib/store.js?upgrade2");
+  assert.deepEqual(byId(await store.listGateways()), [
+    GW("legacy:ble-a", "ble-a", "Athena Gateway 0A1B"),
+    GW("legacy:ble-b", "ble-b", "Athena Gateway 0A1B"),
+  ]);
+  assert.deepEqual(await store.listLights(), [LIGHT], "lights untouched");
+  assert.equal(idb.dbs.get("outdoor-light-app").stores.get("gateways").keyPath, "id");
+});
+
+test("store: a fresh install gets both stores; put, list and delete gateways by id", async () => {
   const idb = new FakeIndexedDB();
   globalThis.indexedDB = idb;
   const store = await import("../lib/store.js?fresh");
   assert.deepEqual(await store.listLights(), []);
   assert.deepEqual(await store.listGateways(), []);
   assert.deepEqual([...idb.dbs.get("outdoor-light-app").stores.keys()].sort(), ["gateways", "lights"]);
-  assert.deepEqual(idb.dbs.get("outdoor-light-app").stores.get("gateways").keyPath, "ble_id");
+  await store.putGateway({ id: "001aff09a07b", ble_id: "ble-1", name: "Athena Gateway A07B", extra: "dropped" });
+  assert.deepEqual(await store.listGateways(), [GW("001aff09a07b", "ble-1", "Athena Gateway A07B")]);
+  assert.throws(() => store.putGateway({ ble_id: "ble-2", name: "x" }), TypeError);
+  assert.throws(() => store.putGateway({ id: "x", ble_id: "", name: "x" }), TypeError);
+  await store.deleteGateway("001aff09a07b");
+  assert.deepEqual(await store.listGateways(), []);
+});
+
+test("store: adoptGateway replaces the same id and legacy rows of the same name or ble_id, keeps others", async () => {
+  const idb = new FakeIndexedDB();
+  idb.seed("outdoor-light-app", 3, {
+    lights: { keyPath: "dev_id", rows: [LIGHT] },
+    gateways: {
+      keyPath: "id",
+      rows: [
+        GW("legacy:ble-a", "ble-a", "Athena Gateway A07B"),
+        GW("legacy:ble-b", "ble-b", "Athena Gateway A07B"),
+        GW("legacy:ble-old", "ble-new", "Renamed"),
+        GW("legacy:ble-c", "ble-c", "Athena Gateway 0C0C"),
+        GW("aabbccddeeff", "ble-d", "Athena Gateway EEFF"),
+      ],
+    },
+  });
+  globalThis.indexedDB = idb;
+  const store = await import("../lib/store.js?adopt");
+  const row = await store.adoptGateway({ id: "001aff09a07b", ble_id: "ble-new", name: "Athena Gateway A07B" });
+  assert.deepEqual(row, GW("001aff09a07b", "ble-new", "Athena Gateway A07B"));
+  assert.deepEqual(byId(await store.listGateways()), [
+    GW("001aff09a07b", "ble-new", "Athena Gateway A07B"),
+    GW("aabbccddeeff", "ble-d", "Athena Gateway EEFF"),
+    GW("legacy:ble-c", "ble-c", "Athena Gateway 0C0C"),
+  ]);
+  // a new permission (new ble_id) for a known id: still one row
+  await store.adoptGateway({ id: "aabbccddeeff", ble_id: "ble-e", name: "Athena Gateway EEFF" });
+  assert.equal((await store.listGateways()).filter((g) => g.id === "aabbccddeeff").length, 1);
+  assert.equal((await store.listGateways()).find((g) => g.id === "aabbccddeeff").ble_id, "ble-e");
+  // old firmware without id: a legacy id; a real row of the same name is not touched
+  await store.adoptGateway({ id: "legacy:ble-x", ble_id: "ble-x", name: "Athena Gateway EEFF" });
+  assert.equal((await store.listGateways()).length, 4);
+  await assert.rejects(() => store.adoptGateway({ id: "", ble_id: "b", name: "n" }), TypeError);
+  assert.deepEqual(await store.listLights(), [LIGHT], "lights untouched");
+});
+
+test("gatewaysReplacedBy and gatewaysToDrop (pure)", async () => {
+  const { gatewaysReplacedBy, gatewaysToDrop } = await import("../lib/store.js?pure");
+  const rows = [
+    GW("legacy:b2", "b2", "Athena Gateway 0A1B"),
+    GW("legacy:b1", "b1", "Athena Gateway 0A1B"),
+    GW("legacy:b3", "b3", "Athena Gateway 0A1B"),
+    GW("legacy:c1", "c1", "Athena Gateway 0C0C"),
+    GW("legacy:d1", "d1", "Athena Gateway EEFF"),
+    GW("aabbccddeeff", "d2", "Athena Gateway EEFF"),
+  ];
+  // the found one stays among same-named legacy rows; a legacy row next to a real one of its name goes
+  assert.deepEqual(gatewaysToDrop(rows, ["b3"]).sort(), ["legacy:b1", "legacy:b2", "legacy:d1"]);
+  // none found: the first by ble_id stays
+  assert.deepEqual(gatewaysToDrop(rows, []).sort(), ["legacy:b2", "legacy:b3", "legacy:d1"]);
+  assert.deepEqual(gatewaysToDrop([GW("legacy:x", "x", "A"), GW("y1", "y", "A")], []), ["legacy:x"]);
+  assert.deepEqual(gatewaysToDrop([GW("r1", "x", "A"), GW("r2", "y", "A")], []), [], "real ids are never dropped");
+  assert.deepEqual(gatewaysReplacedBy(rows, GW("aabbccddeeff", "zz", "Athena Gateway EEFF")).sort(), ["aabbccddeeff", "legacy:d1"]);
 });
 
 test("store: a newer version in another tab closes this connection; the next call opens again", async () => {
   const idb = new FakeIndexedDB();
-  idb.seed("outdoor-light-app", 2, { lights: { keyPath: "dev_id", rows: [LIGHT] }, gateways: { keyPath: "ble_id", rows: [] } });
+  idb.seed("outdoor-light-app", 3, { lights: { keyPath: "dev_id", rows: [LIGHT] }, gateways: { keyPath: "id", rows: [] } });
   globalThis.indexedDB = idb;
   const store = await import("../lib/store.js?versionchange");
   assert.deepEqual(await store.listLights(), [LIGHT]);

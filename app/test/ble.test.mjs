@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RX, SERVICE, TX, cachedLight, chooseGateway, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, rememberLight, waitForAdvertisement } from "../lib/ble.js";
+import { GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RX, SERVICE, TX, cachedLight, chooseGateway, chooseLight, chooseGatewayNamed, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, noteRssi, rememberLight, rssiOf, RSSI_FRESH_MS, waitForAdvertisement, watchAll, watchingWorks } from "../lib/ble.js";
 
 // Counts its registered listeners per event type, to see whether reconnects pile them up.
 class Target extends EventTarget {
@@ -354,4 +354,59 @@ test("ble: a gateway connect always starts on a fresh link and closes the old cl
   await connect(light);
   await connect(light);
   assert.equal(light.disconnects, 0);
+});
+
+const advert = (rssi) => Object.assign(new Event("advertisementreceived"), { rssi });
+
+test("ble: every advertisement's RSSI is noted for 30 s (rssiOf), in waitForAdvertisement and watchAll", async () => {
+  // a fresh page session (own module instance): nothing came yet, a browser without watching proves nothing
+  const fresh = await import("../lib/ble.js?watching");
+  await fresh.watchAll([new FakeDevice("rssi-mute")], 10); // no watchAdvertisements: returns at once
+  assert.equal(fresh.watchingWorks(), false, "no advertisement yet: watching unproven");
+  const quiet = new FakeDevice("rssi-quiet");
+  quiet.watchAdvertisements = async () => {};
+  await fresh.watchAll([quiet], 10);
+  assert.equal(fresh.watchingWorks(), false, "watching started but nothing came (Android without scan permission)");
+  const d = new FakeDevice("rssi-1");
+  d.watchAdvertisements = async () => { setTimeout(() => d.dispatchEvent(advert(-71)), 0); };
+  assert.equal(rssiOf("rssi-1"), null);
+  assert.equal(await waitForAdvertisement(d, 1000), true);
+  assert.equal(rssiOf("rssi-1"), -71);
+  assert.equal(watchingWorks(), true, "an advertisement came: watching works");
+  assert.equal(rssiOf("rssi-1", Date.now() + RSSI_FRESH_MS + 1), null, "stale after 30 s");
+
+  const a = new FakeDevice("rssi-a");
+  const b = new FakeDevice("rssi-b");
+  let stopped = 0;
+  for (const [dev, values] of [[a, [-80, -60]], [b, [-90]]]) {
+    dev.watchAdvertisements = async ({ signal }) => {
+      signal.addEventListener("abort", () => stopped++);
+      values.forEach((v, i) => setTimeout(() => dev.dispatchEvent(advert(v)), i));
+    };
+  }
+  const none = new FakeDevice("rssi-none"); // cannot watch: skipped
+  await watchAll([a, b, none], 30);
+  assert.equal(rssiOf("rssi-a"), -60, "the last one counts");
+  assert.equal(rssiOf("rssi-b"), -90);
+  assert.equal(stopped, 2, "watching stops after the time");
+  assert.equal(a.listeners.advertisementreceived, 0, "listeners removed");
+  noteRssi("rssi-x", undefined);
+  assert.equal(rssiOf("rssi-x"), null, "an event without rssi notes nothing");
+
+  const ctrl = new AbortController();
+  const c = new FakeDevice("rssi-c");
+  c.watchAdvertisements = async () => {};
+  const t0 = Date.now();
+  const p = watchAll([c], 10000, ctrl.signal);
+  ctrl.abort();
+  await p;
+  assert.ok(Date.now() - t0 < 1000, "abort ends the watch early");
+});
+
+test("ble: chooseGatewayNamed offers only the gateway with that name", async () => {
+  let asked = null;
+  const nav = { bluetooth: { requestDevice: async (o) => { asked = o; return new FakeDevice("named"); } } };
+  const d = await chooseGatewayNamed("Athena Gateway A07C", nav);
+  assert.deepEqual(asked, { filters: [{ services: [GATEWAY_SERVICE], name: "Athena Gateway A07C" }] });
+  assert.equal(cachedLight("named"), d);
 });

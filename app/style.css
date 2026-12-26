@@ -56,6 +56,8 @@ header.top .sub { color: var(--muted); font-size: .85rem; font-weight: 400; disp
 .tile .t-name { font-weight: 650; font-size: 1.05rem; }
 .tile .t-state { color: var(--muted); font-size: .88rem; }
 .tile:active { transform: scale(.985); }
+.tile.new { border-style: dashed; }
+#reconnect .btn { margin-top: 12px; }
 
 /* controls rendered by ui.js */
 .switch { position: relative; width: 52px; height: 32px; border-radius: 16px; background: #2a3242; border: 0; cursor: pointer; flex: none; transition: background .2s; }

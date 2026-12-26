@@ -1,5 +1,6 @@
 /* Host tests of the pure gateway parts (components/gw_core). */
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "gw_core.h"
@@ -152,4 +153,113 @@ TEST_CASE("base64url: the gw-wifi-v1 vector box decodes to the vector's bytes", 
     uint8_t ct[416];
     /* {"ssid":"Home Wi-Fi ü","pass":"correct horse 42"} is 50 bytes of UTF-8: ciphertext plus the 16-byte tag */
     TEST_ASSERT_EQUAL_size_t(50 + 16, gw_b64url_decode(CT, strlen(CT), ct, sizeof(ct)));
+}
+
+TEST_CASE("hex id: 12 lowercase hex digits", "[gw]")
+{
+    const uint8_t mac[6] = { 0x00, 0x1a, 0xFF, 0x09, 0xa0, 0x7B };
+    char out[13];
+    memset(out, 'x', sizeof(out));
+    gw_hex_id(mac, out);
+    TEST_ASSERT_EQUAL_STRING("001aff09a07b", out);
+}
+
+TEST_CASE("scan reuse: within 10 s after the last scan only", "[gw]")
+{
+    TEST_ASSERT_FALSE(gw_scan_reuse(5000, 0, false)); /* no list yet */
+    TEST_ASSERT_TRUE(gw_scan_reuse(1000, 1000, true));
+    TEST_ASSERT_TRUE(gw_scan_reuse(10999, 1000, true));
+    TEST_ASSERT_FALSE(gw_scan_reuse(11000, 1000, true));
+    TEST_ASSERT_FALSE(gw_scan_reuse(999, 1000, true)); /* clock before the last scan: scan again */
+}
+
+TEST_CASE("utf8 cut: never inside a character", "[gw]")
+{
+    const char *s = "ab\xC3\xBC" "c"; /* a b ü c */
+    TEST_ASSERT_EQUAL_size_t(5, gw_utf8_cut(s, 5, 10));
+    TEST_ASSERT_EQUAL_size_t(4, gw_utf8_cut(s, 5, 4));
+    TEST_ASSERT_EQUAL_size_t(2, gw_utf8_cut(s, 5, 3)); /* would split the ü */
+    TEST_ASSERT_EQUAL_size_t(2, gw_utf8_cut(s, 5, 2));
+    TEST_ASSERT_EQUAL_size_t(0, gw_utf8_cut(NULL, 3, 2));
+}
+
+static gw_lan_t s_lan; /* about 4 KB: not on the test stack */
+
+static bool add_light(const char *id, const char *name, bool olp, const char *fw)
+{
+    return gw_lan_add_light(&s_lan, id, strlen(id), name, name != NULL ? strlen(name) : 0, olp, fw,
+                            fw != NULL ? strlen(fw) : 0);
+}
+
+TEST_CASE("lan: lights once by id, bad ids skipped, name and fw rules", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_TRUE(add_light("3c84279a1f60", "Balcony", true, "1.4.0"));
+    TEST_ASSERT_FALSE(add_light("3c84279a1f60", "Other", false, NULL)); /* the first answer wins */
+    TEST_ASSERT_FALSE(add_light("", "Empty", true, NULL));
+    TEST_ASSERT_FALSE(add_light("123456789012345678901234567890123", "Long", true, NULL)); /* 33 bytes */
+    TEST_ASSERT_FALSE(add_light("bad\xFF", "Bad", true, NULL));
+    TEST_ASSERT_TRUE(add_light("a1", NULL, false, "bad\xFF"));
+    TEST_ASSERT_TRUE(add_light("a2", "bad\xFF name", true, "123456789012345678901234567890123"));
+    TEST_ASSERT_EQUAL_size_t(3, s_lan.n_lights);
+    TEST_ASSERT_EQUAL_STRING("Balcony", s_lan.lights[0].name);
+    TEST_ASSERT_TRUE(s_lan.lights[0].olp);
+    TEST_ASSERT_EQUAL_STRING("1.4.0", s_lan.lights[0].fw);
+    TEST_ASSERT_EQUAL_STRING("a1", s_lan.lights[1].name); /* no name: the id */
+    TEST_ASSERT_FALSE(s_lan.lights[1].olp);
+    TEST_ASSERT_EQUAL_STRING("", s_lan.lights[1].fw);    /* invalid fw dropped */
+    TEST_ASSERT_EQUAL_STRING("a2", s_lan.lights[2].name); /* invalid name: the id */
+    TEST_ASSERT_EQUAL_STRING("", s_lan.lights[2].fw);    /* too long */
+    TEST_ASSERT_FALSE(s_lan.more);
+}
+
+TEST_CASE("lan: a long name is cut at a UTF-8 boundary", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    char name[80];
+    memset(name, 'a', 63);
+    memcpy(name + 63, "\xC3\xBC" "end", 6); /* the ü starts at byte 63: cut before it */
+    TEST_ASSERT_TRUE(add_light("x", name, true, NULL));
+    TEST_ASSERT_EQUAL_size_t(63, strlen(s_lan.lights[0].name));
+    memset(name, 'b', 64);
+    name[64] = '\0';
+    TEST_ASSERT_TRUE(add_light("y", name, true, NULL));
+    TEST_ASSERT_EQUAL_size_t(64, strlen(s_lan.lights[1].name));
+}
+
+TEST_CASE("lan: at most 16 each, then more", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    char id[8];
+    for (int i = 0; i < GW_LAN_MAX; i++) {
+        snprintf(id, sizeof(id), "l%d", i);
+        TEST_ASSERT_TRUE(add_light(id, "n", true, NULL));
+        snprintf(id, sizeof(id), "g%d", i);
+        TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, "own", id, strlen(id), "G", 1));
+    }
+    TEST_ASSERT_FALSE(s_lan.more);
+    TEST_ASSERT_FALSE(add_light("l0", "n", true, NULL)); /* a duplicate is no overflow */
+    TEST_ASSERT_FALSE(s_lan.more);
+    TEST_ASSERT_FALSE(add_light("l16", "n", true, NULL));
+    TEST_ASSERT_TRUE(s_lan.more);
+    gw_lan_init(&s_lan);
+    for (int i = 0; i <= GW_LAN_MAX; i++) {
+        snprintf(id, sizeof(id), "g%d", i);
+        TEST_ASSERT_EQUAL(i < GW_LAN_MAX, gw_lan_add_peer(&s_lan, "own", id, strlen(id), "G", 1));
+    }
+    TEST_ASSERT_EQUAL_size_t(GW_LAN_MAX, s_lan.n_peers);
+    TEST_ASSERT_TRUE(s_lan.more);
+}
+
+TEST_CASE("lan: the gateway itself is never a peer, each peer once", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_FALSE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07b", 12, "Me", 2));
+    TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07c", 12, "Athena Gateway A07C", 19));
+    TEST_ASSERT_FALSE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07c", 12, "Again", 5));
+    TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, NULL, "ff", 2, NULL, 0));
+    TEST_ASSERT_EQUAL_size_t(2, s_lan.n_peers);
+    TEST_ASSERT_EQUAL_STRING("Athena Gateway A07C", s_lan.peers[0].name);
+    TEST_ASSERT_EQUAL_STRING("ff", s_lan.peers[1].name);
+    TEST_ASSERT_FALSE(s_lan.more);
 }

@@ -37,3 +37,8 @@ size_t gw_scan_prepare(gw_ap_t *aps, size_t n)
     }
     return kept;
 }
+
+bool gw_scan_reuse(int64_t now_ms, int64_t last_ms, bool have)
+{
+    return have && now_ms >= last_ms && now_ms - last_ms < GW_SCAN_REUSE_MS;
+}

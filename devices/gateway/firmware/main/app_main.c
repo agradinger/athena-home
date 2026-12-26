@@ -13,6 +13,7 @@
 #include "mdns.h"
 #include "nvs_flash.h"
 #include "console.h"
+#include "gw_core.h"
 #include "gatt.h"
 #include "route.h"
 #include "setup.h"
@@ -22,6 +23,12 @@ static const char *TAG = "gateway";
 
 static char s_name[24];     /* "Athena Gateway XXXX": the last two bytes of the Bluetooth address */
 static char s_hostname[24]; /* "athena-gateway-xxxx" */
+static char s_id[13];       /* the Bluetooth address as 12 lowercase hex digits (gateway.hello id, mDNS TXT id) */
+
+/* mDNS service _athena-gw._tcp (see ../../README.md "LAN announcement"): other gateways list this one in
+ * gateway.lan. Port 4281 is nominal, nothing listens there. */
+#define ANNOUNCE_SERVICE "_athena-gw"
+#define ANNOUNCE_PORT 4281
 
 void app_main(void)
 {
@@ -41,7 +48,8 @@ void app_main(void)
     }
     snprintf(s_name, sizeof(s_name), "Athena Gateway %02X%02X", mac[4], mac[5]);
     snprintf(s_hostname, sizeof(s_hostname), "athena-gateway-%02x%02x", mac[4], mac[5]);
-    ESP_LOGI(TAG, "%s, firmware %s", s_name, esp_app_get_description()->version);
+    gw_hex_id(mac, s_id);
+    ESP_LOGI(TAG, "%s (%s), firmware %s", s_name, s_id, esp_app_get_description()->version);
 
     gw_setup_start();
     err = gw_wifi_start(s_hostname);
@@ -54,8 +62,17 @@ void app_main(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mDNS: %s (gateway.route answers not_found)", esp_err_to_name(err));
+    } else {
+        mdns_txt_item_t txt[] = {
+            { "id", s_id },
+            { "name", s_name },
+        };
+        err = mdns_service_add(s_name, ANNOUNCE_SERVICE, "_tcp", ANNOUNCE_PORT, txt, sizeof(txt) / sizeof(txt[0]));
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "mDNS announcement: %s (other gateways do not list this one)", esp_err_to_name(err));
+        }
     }
-    err = gw_route_start(s_name);
+    err = gw_route_start(s_name, s_id);
     if (err == ESP_OK) {
         err = gw_gatt_start(s_name);
     }

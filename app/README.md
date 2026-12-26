@@ -6,7 +6,9 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
 
 **Supported** (the app needs Web Bluetooth):
 
-- Chrome on Android; Chrome or Edge on Windows: works properly. Open the app there and install it.
+- Chrome on Android; Chrome on Windows: works properly. Open the app there and install it.
+- Edge on Windows: works, but cannot remember Bluetooth devices between visits: after each new start or app update the
+  home screen shows **Reconnect** (one tap, see below).
 - Other browsers (Samsung Internet, Firefox): no Web Bluetooth, the app does not work.
 - iPhone and iPad: no browser there has Web Bluetooth, so the PWA cannot work. Using iOS? Really bad luck ;-)
 
@@ -44,20 +46,54 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
   in; home → **Add a gateway**; set its Wi-Fi in its card (it opens by itself while the gateway has none); the light
   must be paired with this phone (next to the light) and on the same Wi-Fi. **Not possible through a gateway:**
   pairing a phone, and lights without Wi-Fi. A gateway is a route, not a light: it is kept in a list with
-  **Forget**. Opening a light tries it directly, then each gateway in turn; a gateway that worked is tried first
-  again for the rest of the page session. With gateways saved, a light
-  whose advertisement does not come within 6 s is not tried directly; where the browser cannot watch advertisements
-  at all (nothing known), it is tried directly for at most 8 s. If nothing works, the browser's Bluetooth chooser
-  offers lights and gateways. Over a gateway everything works as directly (the light is shown "· via gateway"), also
-  changing or forgetting the light's Wi-Fi (the reply comes first, then the link drops), except pairing: pair a
-  phone next to the light first.
+  **Forget**, each gateway once (by the id from `gateway.hello`; an entry saved by an older app version is merged
+  with it at its first answer). One gateway connection carries one light at a time.
+- **Route by signal:** the app notes the Bluetooth signal (RSSI) of every advertisement it sees, for 30 s. Without
+  gateways a light is opened directly, as always. With gateways: a light whose signal is **-85 dBm or better** is
+  tried directly first, then the gateways; a weaker one goes through the gateways first, then directly. Gateways are
+  tried strongest signal first; those without a known signal come after (the one that worked last for this light
+  first, then in stored order). Without any known signal of the light the order is: the gateway that worked last for
+  this light, then directly (after waiting up to 6 s for its advertisement; where the browser cannot watch
+  advertisements, directly for at most 8 s), then the other gateways; a weak signal seen in that wait moves the
+  direct try behind the gateways. If nothing works, the browser's Bluetooth chooser offers lights and gateways. Over
+  a gateway everything works as directly (the light is shown "· via gateway"), also changing or forgetting the
+  light's Wi-Fi (the reply comes first, then the link drops), except pairing: pair a phone next to the light first.
+- **Home list:** on opening the home screen (and when the app comes back to the front, at most every 15 s) the app
+  looks for every stored light and gateway without a chooser, watches their advertisements for 5 s, and asks **one**
+  gateway (the strongest, at most 2 tries) for the lights and gateways on its Wi-Fi (`gateway.lan`; the connection
+  ends right after). Each paired light then reads "Admin · Bluetooth" (signal -85 dBm or better, or weaker and not
+  on the gateway's Wi-Fi), "Admin · via gateway" (on the gateway's Wi-Fi), "Admin · not found right now", or
+  "Admin · …" while it checks ("User · …" on user phones). "Not found right now" shows only once an advertisement came in this session (the browser watches
+  advertisements); where watching does not work (no `watchAdvertisements`, or Android delivering nothing) a light
+  without a known signal reads just "Admin" as before. A gateway's answer counts for 2 minutes. A light whose
+  firmware has no gateway link adds "· update the light to use a gateway". Lights on the
+  Wi-Fi that this phone has not paired show as "New · pair it next to the light": a tap starts **Add a light** (the
+  chooser; pairing is always direct, next to the light). Only lights on the Wi-Fi show up this way: a light without
+  Wi-Fi needs **Add a light** next to it.
+- **Reconnect:** when lights or gateways are stored but the browser hands out none of them (it does not remember
+  devices between visits, e.g. Edge, or Chrome without the flag below), home shows a banner with **Reconnect**. It
+  opens the chooser once: a gateway brings back every light it reaches over Wi-Fi, a paired light is found again
+  directly (a light not paired with this phone is not added: use **Add a light** next to it).
 - **Gateway card**: tap a gateway on the home screen. It shows the gateway's Wi-Fi (state, network, address, the
   last failure), whether its setup window is open (and for how many minutes), and offers Search (networks seen by
   the gateway), a password field, **Save**, **Forget network** and **Forget gateway** (on this phone only). Save
   and Forget network work only in the gateway's setup window (no Wi-Fi saved yet, or the first 10 minutes after
   plugging it in) and with the phone near the gateway; after Save the card reads the gateway's state for up to
   30 s and shows connecting, connected (with its address) or the failure. The password is sealed for the gateway
-  (`box`, see the [gateway README](../devices/gateway/README.md#wi-fi-from-the-app-box)) and never stored.
+  (`box`, see the [gateway README](../devices/gateway/README.md#wi-fi-from-the-app-box)) and never stored, also
+  not for the next gateway. Other gateways on the gateway's Wi-Fi that this phone does not know show as "On your
+  Wi-Fi: <name>" with **Add** (the chooser then offers only that gateway).
+
+## Troubleshooting: devices forgotten after an update
+
+After an app update (or a new start of the browser) the app may not find your lights and gateways without the
+chooser: the browser forgot its Bluetooth permissions.
+
+- **Chrome on Android and on PC:** open `chrome://flags/#enable-web-bluetooth-new-permissions-backend`, set "Use the
+  new permissions backend for Web Bluetooth" to **Enabled** and restart Chrome. Then the permissions stay and no
+  chooser is needed after an update.
+- **Edge:** has no such setting: tap **Reconnect** on the home screen once and pick a gateway (or a light). On a PC,
+  use Chrome instead.
 
 ## Files
 
@@ -72,9 +108,9 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
 | `lib/proto.js`                      | Plain and sealed messages, session keys, counters                          |
 | `lib/pairing.js`                    | OLP1 pairing (ECDH P-256, HKDF, HMAC, SHA-256 via Web Crypto)              |
 | `lib/patterns.js`                   | Comparison pictures                                                        |
-| `lib/route.js`                      | Direct or via a gateway: `gateway.hello`, `gateway.route`, page-session memory |
+| `lib/route.js`                      | Direct or via a gateway by signal: `gateway.hello`, `gateway.route`, page-session memory; the home list (`homeList`) |
 | `lib/gateway.js`                    | Gateway card: settings description, status text, Wi-Fi `box` (ECDH, HKDF, AES-GCM via Web Crypto), polling |
-| `lib/store.js`                      | IndexedDB `lights` (key stored as a non-extractable CryptoKey); `gateways` `{ble_id, name}` (DB_VERSION 2) |
+| `lib/store.js`                      | IndexedDB `lights` (key stored as a non-extractable CryptoKey); `gateways` `{id, ble_id, name}` by `id` (DB_VERSION 3; rows from version 2 become `id: "legacy:" + ble_id` and are merged at the gateway's first `gateway.hello`) |
 | `test/`                             | Node tests, test vectors (`vectors/pair-v1.json`, `vectors/gw-wifi-v1.json`) and their generators |
 
 No dependencies, no build step.
@@ -164,8 +200,9 @@ the full 16 KB log stays on the web page (`/api/log`).
 
 **Gateway and LAN link** (see the [BLE gateway](../devices/gateway/README.md)). The gateway has its own GATT service
 `e42c0011-3a56-4cf2-afc4-d02c9b039f77` (RX `…0012…`, TX `…0013…`) with the same packet framing. Message kind
-`0x10` + plain JSON is a gateway control message (`gateway.hello`, `gateway.route{dev}` → `{dev, name}`,
-`gateway.wifi.scan`, `gateway.wifi.set{ssid, box}`, `gateway.wifi.forget`; see the gateway README), answered by the
+`0x10` + plain JSON is a gateway control message (`gateway.hello` with the gateway's `id`, `gateway.route{dev}` →
+`{dev, name}`, `gateway.lan` → `{lights:[{dev, name, olp, fw?}], gateways:[{id, name}], more?}` (mDNS only, the
+gateway never parses OLP1), `gateway.wifi.scan`, `gateway.wifi.set{ssid, box}`, `gateway.wifi.forget`; see the gateway README), answered by the
 gateway and never forwarded; kinds `0x01` and `0x02` go byte for byte to the routed light and back. Errors of the
 gateway itself carry `source: "gateway"` in the app and have their own wording (e.g. `busy`: this gateway connection
 is already routed; `timeout`: the gateway did not answer). Between gateway and light each message travels over TCP (port 4280, TXT `olp` of

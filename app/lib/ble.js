@@ -53,6 +53,11 @@ export async function chooseGateway(nav = globalThis.navigator) {
   return rememberLight(await nav.bluetooth.requestDevice({ filters: [{ services: [GATEWAY_SERVICE] }] }));
 }
 
+// The chooser for the one gateway with this name (a gateway seen on the Wi-Fi, offered with Add on a gateway card).
+export async function chooseGatewayNamed(name, nav = globalThis.navigator) {
+  return rememberLight(await nav.bluetooth.requestDevice({ filters: [{ services: [GATEWAY_SERVICE], name }] }));
+}
+
 // The chooser offering lights and gateways. Which kind was picked shows on connect(device, { profile: "auto" })
 // as client.profile ("light" or "gateway"): the browser does not tell which filter matched.
 export async function chooseLightOrGateway(nav = globalThis.navigator) {
@@ -82,20 +87,71 @@ export async function findLight(bleId, nav = globalThis.navigator) {
   return device ? { device, cached: false } : null;
 }
 
+// The signal strength of every advertisement seen during any watch, by device id (page session only).
+export const RSSI_FRESH_MS = 30000;
+const signals = new Map(); // ble_id -> { rssi, at }
+let advertsSeen = false; // an advertisement came in this page session: watching works here
+
+export function noteRssi(bleId, rssi, at = Date.now()) {
+  if (bleId && typeof rssi === "number" && Number.isFinite(rssi)) signals.set(bleId, { rssi, at });
+}
+
+// The last RSSI (dBm) of this device if it is at most RSSI_FRESH_MS old, else null.
+export function rssiOf(bleId, now = Date.now()) {
+  const s = bleId ? signals.get(bleId) : null;
+  return s && now - s.at <= RSSI_FRESH_MS ? s.rssi : null;
+}
+
+const noteEvent = (device) => (e) => {
+  advertsSeen = true;
+  noteRssi(device.id, e && e.rssi);
+};
+
+// True once any advertisement came in this page session. Until then a missing RSSI says nothing: the browser may
+// not watch at all (no watchAdvertisements), or deliver nothing (Android, scan permission).
+export function watchingWorks() {
+  return advertsSeen;
+}
+
 // Chrome connects more reliably to a remembered device after it has seen an advertisement.
 // Waits up to ms for one. Returns true when one came, false when none came in time,
-// null when the browser cannot watch advertisements (then nothing is known).
+// null when the browser cannot watch advertisements (then nothing is known). Its RSSI is noted (rssiOf).
 export async function waitForAdvertisement(device, ms) {
   if (!device.watchAdvertisements) return null;
   const ctrl = new AbortController();
+  const note = noteEvent(device);
   try {
     return await new Promise((resolve) => {
       const t = setTimeout(() => resolve(false), ms);
-      device.addEventListener("advertisementreceived", () => { clearTimeout(t); resolve(true); }, { once: true });
+      device.addEventListener("advertisementreceived", (e) => { note(e); clearTimeout(t); resolve(true); }, { once: true });
       device.watchAdvertisements({ signal: ctrl.signal }).catch(() => { clearTimeout(t); resolve(null); });
     });
   } finally {
     ctrl.abort();
+  }
+}
+
+// Watches the advertisements of all these devices for ms and notes every RSSI (the home list). Resolves after ms,
+// or at once when the browser cannot watch; signal (an AbortSignal) ends it early.
+export async function watchAll(devices, ms, signal) {
+  const watching = devices.filter((d) => d && d.watchAdvertisements);
+  if (!watching.length) return;
+  const ctrl = new AbortController();
+  const stops = [];
+  try {
+    for (const d of watching) {
+      const note = noteEvent(d);
+      d.addEventListener("advertisementreceived", note);
+      stops.push(() => d.removeEventListener("advertisementreceived", note));
+      d.watchAdvertisements({ signal: ctrl.signal }).catch(() => {});
+    }
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      if (signal) signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+  } finally {
+    ctrl.abort();
+    for (const stop of stops) stop();
   }
 }
 
@@ -142,7 +198,8 @@ export async function connect(device, opts = {}) {
   }
   let server;
   try {
-    const noAnswer = profile === "gateway" ? PROFILES.gateway.noAnswer : PROFILES.light.noAnswer;
+    const noAnswer =
+      profile === "auto" ? "The device did not answer. Is it switched on and nearby?" : PROFILES[profile].noAnswer;
     server = await withTimeout(device.gatt.connect(), opts.connectTimeoutMs || CONNECT_TIMEOUT_MS, noAnswer);
   } catch (e) {
     // also when not connected: per the Web Bluetooth spec, disconnect() aborts a connect() still pending,
@@ -177,7 +234,7 @@ export async function connect(device, opts = {}) {
     };
     const onGone = () => {
       unwire();
-      c.close("Connection to the light lost");
+      c.close(name === "gateway" ? "Connection to the gateway lost" : "Connection to the light lost");
     };
     // a late event from an earlier connection must not end this one
     onDisconnected = () => {

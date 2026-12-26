@@ -47,11 +47,12 @@ static size_t utf8_seq(const unsigned char *s, size_t max, uint32_t *cp)
 
 bool gw_text_valid(const char *text, size_t max_len)
 {
-    if (text == NULL) {
-        return false;
-    }
-    const size_t len = strlen(text);
-    if (len < 1 || len > max_len) {
+    return text != NULL && gw_text_valid_n(text, strlen(text), max_len);
+}
+
+bool gw_text_valid_n(const char *text, size_t len, size_t max_len)
+{
+    if (text == NULL || len < 1 || len > max_len) {
         return false;
     }
     const unsigned char *s = (const unsigned char *)text;
@@ -65,6 +66,28 @@ bool gw_text_valid(const char *text, size_t max_len)
         i += n;
     }
     return true;
+}
+
+size_t gw_utf8_cut(const char *text, size_t len, size_t max)
+{
+    if (text == NULL || len <= max) {
+        return text == NULL ? 0 : len;
+    }
+    size_t n = max;
+    while (n > 0 && ((unsigned char)text[n] & 0xC0u) == 0x80u) {
+        n--; /* text[n] continues a character: cut before that character */
+    }
+    return n;
+}
+
+void gw_hex_id(const uint8_t mac[6], char out[13])
+{
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 6; i++) {
+        out[2 * i] = HEX[mac[i] >> 4];
+        out[2 * i + 1] = HEX[mac[i] & 0x0Fu];
+    }
+    out[12] = '\0';
 }
 
 static bool is_hex(char c)

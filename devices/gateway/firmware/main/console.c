@@ -5,6 +5,7 @@
 
 #include "esp_check.h"
 #include "esp_console.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "wifi.h"
 
@@ -38,10 +39,20 @@ int __wrap_linenoiseHistoryAdd(const char *line)
     return 0;
 }
 
-/* The REPL frees every line after it ran: the buffer linenoise edited in is wiped first. */
+/* The REPL frees every line after it ran: the whole buffer linenoise edited in is wiped first (its full allocation:
+ * an edited line may have left bytes after the first NUL, e.g. a deleted password). */
 void __wrap_linenoiseFree(void *ptr)
 {
-    wipe(ptr);
+    if (ptr != NULL) {
+        size_t n = heap_caps_get_allocated_size(ptr);
+        if (n == 0) {
+            n = strlen(ptr); /* size unknown: at least the line */
+        }
+        volatile char *p = ptr;
+        while (n--) {
+            *p++ = '\0';
+        }
+    }
     __real_linenoiseFree(ptr);
 }
 

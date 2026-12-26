@@ -24,6 +24,7 @@
 #include "lwip/sockets.h"
 #include "mdns.h"
 #include "gatt.h"
+#include "gw_core.h"
 #include "lamp_ble_frame.h"
 #include "olp_lan_frame.h"
 #include "setup.h"
@@ -46,7 +47,13 @@
 #define LIGHT_ID_MAX 32        /* light id (hello.dev.id) */
 #define LIGHT_NAME_MAX 64      /* light name from mDNS (the light allows 32 bytes) */
 #define SERVICE "_outdoor-light"
+#define GW_SERVICE "_athena-gw" /* other gateways (app_main.c) */
 #define PROTO "_tcp"
+#define LAN_QUERY_MS 1500       /* gateway.lan: both mDNS queries run this long */
+#define LAN_DONE_MS 3000        /* ... and are surely over this long after they started */
+#define LAN_LOCK_MS 4000        /* gateway.lan waits this long for another lookup, then busy */
+#define LAN_JSON_BUDGET 3500    /* the reply stays well below the 4096-byte message limit */
+#define LAN_QUERY_RESULTS (2 * GW_LAN_MAX) /* answers per query, duplicates included: gw_lan_add_* cut at 16 */
 
 static const char *TAG = "route";
 
@@ -76,6 +83,8 @@ static slot_t s_slots[GW_GATT_SLOTS];
 static TaskHandle_t s_up_tasks[GW_GATT_SLOTS];
 static TaskHandle_t s_lan_task;
 static const char *s_name;
+static const char *s_id;     /* 12 hex digits (gw_hex_id) */
+static gw_lan_t s_lan;       /* gateway.lan's collector, under s_lookup_lock (about 3.7 KB: not on a stack) */
 static uint8_t s_rx[RX_CHUNK]; /* lan task only */
 
 /* ---------------------------------------------------------------- mDNS lookup */
@@ -339,6 +348,7 @@ static void op_hello(int slot, uint32_t gen, double id)
     cJSON *d = cJSON_CreateObject();
     if (d != NULL) {
         cJSON_AddNumberToObject(d, "proto", 1);
+        cJSON_AddStringToObject(d, "id", s_id);
         cJSON_AddNumberToObject(d, "mtu", gw_gatt_mtu(slot, gen));
         cJSON_AddStringToObject(d, "name", s_name);
         cJSON_AddStringToObject(d, "fw", esp_app_get_description()->version);
@@ -420,6 +430,139 @@ static void op_route(int slot, uint32_t gen, double id, const cJSON *args)
     reply_ok(slot, gen, id, data);
 }
 
+/* ---------------------------------------------------------------- gateway.lan */
+
+/* Collect one query's answers into s_lan (lights: true for _outdoor-light, false for _athena-gw). Under the lock. */
+static void lan_collect(const mdns_result_t *r, bool lights)
+{
+    for (; r != NULL; r = r->next) {
+        if (r->txt == NULL) {
+            continue; /* no TXT: no id */
+        }
+        size_t id_len = 0;
+        const char *id = txt_get(r, "id", &id_len);
+        if (id == NULL) {
+            continue;
+        }
+        size_t name_len = 0;
+        const char *name = txt_get(r, "name", &name_len);
+        if ((name == NULL || name_len == 0) && r->instance_name != NULL) {
+            name = r->instance_name;
+            name_len = strlen(name);
+        }
+        if (lights) {
+            size_t olp_len = 0;
+            const char *olp = txt_get(r, "olp", &olp_len);
+            size_t fw_len = 0;
+            const char *fw = txt_get(r, "version", &fw_len);
+            (void)gw_lan_add_light(&s_lan, id, id_len, name, name_len, parse_port(olp, olp_len) != 0, fw, fw_len);
+        } else {
+            (void)gw_lan_add_peer(&s_lan, s_id, id, id_len, name, name_len);
+        }
+    }
+}
+
+/* Wait for a query to end (it ends by itself after LAN_QUERY_MS), collect and delete it. */
+static void lan_finish(mdns_search_once_t *q, bool lights, int64_t start_ms)
+{
+    if (q == NULL) {
+        return;
+    }
+    mdns_result_t *res = NULL;
+    const int64_t left = start_ms + LAN_DONE_MS - esp_timer_get_time() / 1000;
+    if (!mdns_query_async_get_results(q, left > 0 ? (uint32_t)left : 0, &res, NULL)) {
+        ESP_LOGW(TAG, "gateway.lan: an mDNS query did not end (left running)");
+        return; /* it cannot be deleted while it runs: a small leak, never a use after free */
+    }
+    lan_collect(res, lights);
+    mdns_query_results_free(res);
+    if (mdns_query_async_delete(q) != ESP_OK) {
+        ESP_LOGW(TAG, "gateway.lan: an mDNS query could not be deleted");
+    }
+}
+
+/* Worst-case JSON length of a string (escapes) plus its key and quotes. */
+static size_t json_cost(const char *s)
+{
+    return 2 * strlen(s) + 12;
+}
+
+/* gateway.lan: lets the app see which lights and gateways are on the Wi-Fi without connecting to each. Shares the
+ * mDNS lookup lock with gateway.route. */
+static void op_lan(int slot, uint32_t gen, double id)
+{
+    if (gw_wifi_state() != GW_WIFI_CONNECTED) {
+        reply_error(slot, gen, &id, "no_wifi", "The gateway is not connected to the Wi-Fi");
+        return;
+    }
+    if (xSemaphoreTake(s_lookup_lock, pdMS_TO_TICKS(LAN_LOCK_MS)) != pdTRUE) {
+        reply_error(slot, gen, &id, "busy", "The gateway is busy. Please try again in a moment.");
+        return;
+    }
+    gw_lan_init(&s_lan);
+    const int64_t start = esp_timer_get_time() / 1000;
+    /* both queries run at the same time: about LAN_QUERY_MS in total */
+    /* more answers than kept, so a 17th distinct one is seen and sets more */
+    mdns_search_once_t *ql =
+        mdns_query_async_new(NULL, SERVICE, PROTO, MDNS_TYPE_PTR, LAN_QUERY_MS, LAN_QUERY_RESULTS, NULL);
+    mdns_search_once_t *qg =
+        mdns_query_async_new(NULL, GW_SERVICE, PROTO, MDNS_TYPE_PTR, LAN_QUERY_MS, LAN_QUERY_RESULTS, NULL);
+    if (ql == NULL || qg == NULL) {
+        ESP_LOGW(TAG, "gateway.lan: mDNS query could not start");
+    }
+    lan_finish(ql, true, start);
+    lan_finish(qg, false, start);
+
+    cJSON *d = cJSON_CreateObject();
+    cJSON *lights = d != NULL ? cJSON_AddArrayToObject(d, "lights") : NULL;
+    cJSON *peers = d != NULL ? cJSON_AddArrayToObject(d, "gateways") : NULL;
+    bool cut = false; /* the JSON budget is used up */
+    size_t budget = LAN_JSON_BUDGET;
+    for (size_t i = 0; lights != NULL && !cut && i < s_lan.n_lights; i++) {
+        const gw_lan_light_t *l = &s_lan.lights[i];
+        const size_t cost = json_cost(l->dev) + json_cost(l->name) + json_cost(l->fw) + 24;
+        cJSON *o = cost <= budget ? cJSON_CreateObject() : NULL;
+        if (o == NULL) {
+            cut = true;
+            break;
+        }
+        budget -= cost;
+        cJSON_AddStringToObject(o, "dev", l->dev);
+        cJSON_AddStringToObject(o, "name", l->name);
+        cJSON_AddBoolToObject(o, "olp", l->olp);
+        if (l->fw[0] != '\0') {
+            cJSON_AddStringToObject(o, "fw", l->fw);
+        }
+        cJSON_AddItemToArray(lights, o);
+    }
+    for (size_t i = 0; peers != NULL && !cut && i < s_lan.n_peers; i++) {
+        const gw_lan_peer_t *p = &s_lan.peers[i];
+        const size_t cost = json_cost(p->id) + json_cost(p->name) + 8;
+        cJSON *o = cost <= budget ? cJSON_CreateObject() : NULL;
+        if (o == NULL) {
+            cut = true;
+            break;
+        }
+        budget -= cost;
+        cJSON_AddStringToObject(o, "id", p->id);
+        cJSON_AddStringToObject(o, "name", p->name);
+        cJSON_AddItemToArray(peers, o);
+    }
+    const bool more = s_lan.more || cut;
+    if (more && d != NULL) {
+        cJSON_AddTrueToObject(d, "more");
+    }
+    ESP_LOGI(TAG, "slot %d: gateway.lan: %u lights, %u gateways%s", slot, (unsigned)s_lan.n_lights,
+             (unsigned)s_lan.n_peers, more ? ", more" : "");
+    xSemaphoreGive(s_lookup_lock);
+    if (lights == NULL || peers == NULL) {
+        cJSON_Delete(d);
+        reply_error(slot, gen, &id, "busy", "The gateway is busy. Please try again in a moment.");
+        return;
+    }
+    reply_ok(slot, gen, id, d);
+}
+
 /* gateway.wifi.scan, .set and .forget (setup.c). A set or forget is applied after its reply went out. */
 static void op_wifi(int slot, uint32_t gen, double id, const char *what, const cJSON *args)
 {
@@ -458,6 +601,8 @@ static void handle_control(int slot, uint32_t gen, const uint8_t *json, size_t l
         op_hello(slot, gen, id);
     } else if (cJSON_IsString(op) && strcmp(op->valuestring, "gateway.route") == 0) {
         op_route(slot, gen, id, args);
+    } else if (cJSON_IsString(op) && strcmp(op->valuestring, "gateway.lan") == 0) {
+        op_lan(slot, gen, id);
     } else if (cJSON_IsString(op) && strncmp(op->valuestring, "gateway.wifi.", 13) == 0) {
         op_wifi(slot, gen, id, op->valuestring + 13, args);
     } else {
@@ -730,11 +875,12 @@ void gw_route_log_ram(const char *when)
 
 /* ---------------------------------------------------------------- start */
 
-esp_err_t gw_route_start(const char *name)
+esp_err_t gw_route_start(const char *name, const char *id)
 {
     ESP_RETURN_ON_FALSE(s_lookup_lock == NULL, ESP_ERR_INVALID_STATE, TAG, "already started");
-    ESP_RETURN_ON_FALSE(name != NULL, ESP_ERR_INVALID_ARG, TAG, "name");
+    ESP_RETURN_ON_FALSE(name != NULL && id != NULL, ESP_ERR_INVALID_ARG, TAG, "name");
     s_name = name;
+    s_id = id;
     s_lookup_lock = xSemaphoreCreateMutex();
     s_lookup_done = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_lookup_lock != NULL && s_lookup_done != NULL, ESP_ERR_NO_MEM, TAG, "lookup");

@@ -27,8 +27,10 @@ over Wi-Fi with `ble_only`. Pair a phone once next to the light, then use it thr
    **Save**. After a few seconds the card says "connected".
 4. The light must be **paired with this phone** (do that next to the light) and **on the same Wi-Fi** (light:
    Settings → Wi-Fi).
-5. Open the light as always. If Bluetooth does not reach it, the app tries each saved gateway; the light then shows
-   "· via gateway".
+5. Open the light as always. The app takes the best route by signal: Bluetooth directly while the light's signal is
+   at least -85 dBm, else the gateway with the strongest signal (the light then shows "· via gateway"). On the home
+   screen the app asks one gateway which lights and gateways are on the Wi-Fi (`gateway.lan`), so every paired light
+   shows whether it is reachable, and a new light on the Wi-Fi shows with "pair it next to the light".
 
 **What does not work through a gateway:**
 
@@ -89,11 +91,13 @@ In `idf.py -p COMx monitor` (an `esp_console` prompt `gateway>`, UART0 at 115200
 - `wifi_set <ssid> [password]` saves the network in NVS and connects. Without a password the network is open. An SSID
   or password with spaces goes in double quotes: `wifi_set "My Wi-Fi" "my password"`.
 - `wifi_status` shows the state (`connected`, `connecting` or `none`), the SSID, the IP and the signal.
-- `wifi_forget` disconnects and erases the saved network.
+- `wifi_forget` erases the saved network, then disconnects. If the erase fails, the gateway stays on its network and
+  the command reports the error.
 
-The console needs no setup window (USB means the board is in hand). The password is never logged and never printed
-back; the console keeps **no history** (every line may hold a password, also a mistyped command) and wipes each line
-after it ran. Logs go to UART0 only (no mirror on the native USB port).
+The console needs no setup window (USB means the board is in hand). Neither the password nor the SSID is ever logged
+(`wifi_status` shows the SSID when asked), and the password is never printed back; the console keeps **no history**
+(every line may hold a password, also a mistyped command) and wipes the whole
+line buffer (its full allocation, not only up to the first NUL) after each line ran. Logs go to UART0 only (no mirror on the native USB port).
 
 ## Bluetooth (GATT)
 
@@ -120,13 +124,31 @@ The first byte of a message is its kind:
 
 | Op             | Args → reply                                                                                       |
 | -------------- | -------------------------------------------------------------------------------------------------- |
-| `gateway.hello` | → `{proto:1, mtu, name, fw, wifi, ssid?, ip?, wifi_error?, pk, setup_open, setup_min_left}`; `mtu` is the ATT MTU of this connection (packets: `mtu − 3`); `wifi` is `connected`, `connecting` or `none`; `ssid` while a network is saved, `ip` while connected; `wifi_error` (`auth`, `no_ap` or `failed`) while connecting after a failed try; `pk` the gateway's public key of this connection (below); `setup_open` whether set and forget are allowed now (without the RSSI check), `setup_min_left` the whole minutes left of the power-on window (0 when closed) |
+| `gateway.hello` | → `{proto:1, id, mtu, name, fw, wifi, ssid?, ip?, wifi_error?, pk, setup_open, setup_min_left}`; `mtu` is the ATT MTU of this connection (packets: `mtu − 3`); `id` the gateway's Bluetooth address as 12 lowercase hex digits (stable across restarts and a new browser permission: the app keeps each gateway once by it); `wifi` is `connected`, `connecting` or `none`; `ssid` while a network is saved, `ip` while connected; `wifi_error` (`auth`, `no_ap` or `failed`) while connecting after a failed try; `pk` the gateway's public key of this connection (below); `setup_open` whether set and forget are allowed now (without the RSSI check), `setup_min_left` the whole minutes left of the power-on window (0 when closed) |
 | `gateway.route` | `{dev}` → `{dev, name}`: connects this Bluetooth connection to the light with id `dev` (`hello.dev.id`); answered once TCP is up |
-| `gateway.wifi.scan` | → `{networks:[{ssid, rssi, secure}]}`: strongest first, each SSID once (its strongest), only valid UTF-8 names, at most 20 and within about 3.5 KB of JSON; blocks a few seconds; always allowed |
+| `gateway.lan` | → `{lights:[{dev, name, olp, fw?}], gateways:[{id, name}], more?:true}`: the lights and other gateways on the Wi-Fi, from mDNS (below); about 1.5 s |
+| `gateway.wifi.scan` | → `{networks:[{ssid, rssi, secure}]}`: strongest first, each SSID once (its strongest), only valid UTF-8 names, at most 20 and within about 3.5 KB of JSON; blocks a few seconds; always allowed. A scan within 10 s after the last one finished returns that list again without scanning the radio (no error) |
 | `gateway.wifi.set` | `{ssid, box}` → `{message}`: setup window and RSSI as above; the reply comes first, then the gateway leaves the old network and connects in the background (the app reads `gateway.hello` again for the result) |
 | `gateway.wifi.forget` | → `{message}`: setup window and RSSI as above; disconnects and erases the saved network |
 
 Wording of the errors the app shows is in `app/app.js` (`GATEWAY_MESSAGES`).
+
+`gateway.hello` shows the gateway's SSID and IP address to any phone in Bluetooth range, without pairing: by design,
+the app needs them before it knows the gateway, and they are no secret on the home network.
+
+`gateway.lan`: the gateway sends two mDNS PTR queries together, `_outdoor-light._tcp` (lights) and `_athena-gw._tcp`
+(gateways, see "LAN announcement"), waits 1.5 s and takes up to 32 answers of each (duplicates included), of which it keeps at most 16 different ids.
+
+- A light: `dev` = TXT `id` (1–32 bytes of valid UTF-8, else the answer is skipped), `name` = TXT `name`, else the
+  instance name (at most 64 bytes, cut at a UTF-8 character boundary; the id if neither is valid UTF-8), `olp`
+  whether TXT `olp` is a port (false: the light's firmware has no LAN link), `fw` = TXT `version` (only if it is valid
+  UTF-8 of at most 32 bytes).
+- A gateway: `id` and `name` from its TXT, same rules; the gateway itself is never listed.
+- Each id once (the first answer). The JSON stays within 3.5 KB (the reply within one 4096-byte message); entries cut
+  by that or by the 16-answer limit set `more: true`.
+- Errors: `no_wifi` without a Wi-Fi connection; `busy` when another phone's `gateway.lan` or `gateway.route` lookup
+  holds the mDNS lookup for more than 4 s. The gateway only reads mDNS here, it opens no connection and sends no OLP1
+  bytes.
 
 `gateway.route`: the gateway looks up `_outdoor-light._tcp` by mDNS for at most 3 s and stops as soon as a service with
 TXT `id` = `dev` is seen; it reads the LAN port from TXT `olp` and connects over TCP within at most 3 s. One route per
@@ -138,10 +160,16 @@ Bluetooth connection; it lasts until either side ends.
 | `not_found`   | no light with this id answered mDNS within 3 s                          |
 | `light_old`   | the light was found but has no TXT `olp` (firmware without a LAN link)  |
 | `unreachable` | the TCP connection to the light failed or took longer than 3 s          |
-| `busy`        | this Bluetooth connection already has a route; a scan is not possible right now |
+| `busy`        | this Bluetooth connection already has a route; a scan is not possible right now; `gateway.lan`: another phone's lookup did not finish within 4 s ("The gateway is busy. Please try again in a moment.") |
 | `locked`      | `gateway.wifi.set` or `.forget` outside the setup window                 |
 | `too_far`     | `gateway.wifi.set` or `.forget` with an RSSI below -75 dBm (or unknown)  |
 | `bad_request` | `dev` missing or not a string, an unknown op, a box that does not open, an SSID outside 1–32 bytes or a password not 0 or 8–63 characters (or 64 hex digits) |
+
+### LAN announcement
+
+While it has Wi-Fi, the gateway announces itself by mDNS as the service `_athena-gw._tcp` (instance: its name), port
+**4281** (nominal: nothing listens there), TXT `id` (as in `gateway.hello`) and `name`. Other gateways list it in
+`gateway.lan`, so the app can offer to add a gateway it does not know yet.
 
 ### Wi-Fi from the app (`box`)
 
@@ -174,12 +202,14 @@ gateway right after plugging it in. Test vectors: `app/test/vectors/gw-wifi-v1.j
 ## App
 
 The app treats the gateway as a route, not as a light: Add a light pairs directly over
-Bluetooth as before; a light is then opened either directly or "via gateway" (the app chooses the gateway in the
-browser's Bluetooth chooser and sends `gateway.hello` and `gateway.route`). Tapping a gateway on the home screen opens
-its card (Wi-Fi state, setup window, scan, password, Save, Forget network, Forget gateway). See
-[`app/`](../../app/README.md).
+Bluetooth as before; a light is then opened either directly or "via gateway" (`gateway.hello`, `gateway.route`), by
+signal strength. The home screen merges the stored lights with one gateway's `gateway.lan` answer. The app keeps each
+gateway once, by its `id`. Tapping a gateway on the home screen opens its card (Wi-Fi state, setup window, scan,
+password, Save, Forget network, Forget gateway, and the other gateways on the Wi-Fi with Add). One light per gateway
+connection. See [`app/`](../../app/README.md).
 
 ## Tests
 
 `firmware\test_apps\host\build.bat` builds the pure part (`firmware/components/gw_core`: setup window and RSSI gate,
-UTF-8 check, base64url, scan list) with MSVC and runs its tests.
+UTF-8 check, base64url, scan list and its 10 s reuse, the hex id, the `gateway.lan` collector) with MSVC and runs its
+tests.

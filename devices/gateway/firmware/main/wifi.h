@@ -1,7 +1,7 @@
 /*
  * Wi-Fi station of the gateway (see ../../README.md "Wi-Fi"). The network is saved in NVS (namespace "gateway",
  * our own keys; the driver stores nothing). With a saved network the gateway reconnects forever: first after 2 s,
- * doubling up to 60 s. The password is never logged or printed.
+ * doubling up to 60 s. The password is never logged or printed, the SSID is never logged.
  */
 #pragma once
 
@@ -48,7 +48,7 @@ void gw_wifi_get_status(gw_wifi_status_t *out);
  */
 esp_err_t gw_wifi_set(const char *ssid, const char *password);
 
-/** Disconnect and erase the saved network. */
+/** Erase the saved network, then disconnect. If the erase fails, nothing changes and the error is returned. */
 esp_err_t gw_wifi_forget(void);
 
 /** True while a network is saved. */
@@ -56,6 +56,7 @@ bool gw_wifi_saved(void);
 
 /**
  * Scan all channels (blocks a few seconds) and fill out with at most max networks, cleaned by gw_scan_prepare().
+ * Within GW_SCAN_REUSE_MS after the last scan finished, its list comes again at once (no radio scan).
  * @return ESP_ERR_INVALID_STATE while another scan runs; the driver's error if the scan failed
  */
 esp_err_t gw_wifi_scan(gw_ap_t *out, size_t max, size_t *count);

@@ -1,17 +1,21 @@
 // Direct or via a gateway (lib/route.js) against injected fake connectors: the order of the tries, the 6 s
-// advertisement rule, errors moving on to the next gateway, and the page-session memory.
+// advertisement rule, the order by signal strength, errors moving on to the next gateway, the page-session memory,
+// and the home list.
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { LightError } from "../lib/client.js";
-import { ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, routeThrough } from "../lib/route.js";
+import { ADVERT_WAIT_MS, DIRECT_MIN_RSSI, LAN_MAX_AGE_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "../lib/route.js";
 
 const LIGHT = { dev_id: "3c84279a1f60", name: "Balcony", ble_id: "light-ble" };
-const B1 = { ble_id: "gateway-1", name: "Athena Gateway 0A1B" };
-const B2 = { ble_id: "gateway-2", name: "Athena Gateway 2C3D" };
+const B1 = { id: "gw-id-1", ble_id: "gateway-1", name: "Athena Gateway 0A1B" };
+const B2 = { id: "gw-id-2", ble_id: "gateway-2", name: "Athena Gateway 2C3D" };
+const B3 = { id: "gw-id-3", ble_id: "gateway-3", name: "Athena Gateway 4E5F" };
 
-// devices: ble_id -> { cached, seen (true/false/null), fail (connect error), route (gateway.route error code) }
+// devices: ble_id -> { cached, seen (true/false/null), fail (connect error), route (gateway.route error code),
+// rssi (known signal from the start), rssiAfterWait (a signal noted by the advertisement wait) }
 function world(devices) {
+  const rssi = new Map(Object.entries(devices).filter(([, d]) => typeof d.rssi === "number").map(([k, d]) => [k, d.rssi]));
   const log = [];
   const clients = [];
   const find = async (bleId) => {
@@ -21,6 +25,7 @@ function world(devices) {
   const waitForAdvertisement = async (device, ms) => {
     log.push(["wait", device.id, ms]);
     const d = devices[device.id];
+    if (typeof d.rssiAfterWait === "number") rssi.set(device.id, d.rssiAfterWait);
     return d.seen === undefined ? true : d.seen;
   };
   const connect = async (device, opts) => {
@@ -46,7 +51,8 @@ function world(devices) {
     clients.push(c);
     return c;
   };
-  return { router: new Router({ find, waitForAdvertisement, connect }), log, clients };
+  const rssiOf = (bleId) => (rssi.has(bleId) ? rssi.get(bleId) : null);
+  return { router: new Router({ find, waitForAdvertisement, connect, rssiOf }), log, clients };
 }
 
 const connects = (log) => log.filter((e) => e[0] === "connect").map((e) => e[1]);
@@ -154,8 +160,8 @@ test("route: page-session memory tries the gateway that worked first, until dire
   assert.deepEqual(connects(w.log), ["light-ble"], "direct worked: no gateway first any more");
 
   // a forgotten gateway is not tried first any more
-  w.router.remember(LIGHT.dev_id, "gateway-1");
-  w.router.forgetGateway("gateway-1");
+  w.router.remember(LIGHT.dev_id, "gw-id-1");
+  w.router.forgetGateway("gw-id-1");
   assert.equal(w.router.memory.size, 0);
 });
 
@@ -248,4 +254,144 @@ test("routeThrough: a flow left after gateway.hello asks for no route and ends a
   };
   await assert.rejects(routeThrough(client, "abc", () => current), { code: "cancelled" });
   assert.deepEqual(calls, ["hello"], "no gateway.route for a flow that is gone");
+});
+
+/* ---- order by signal strength */
+
+test("route: a strong direct signal goes first, without waiting for an advertisement", async () => {
+  const w = world({ "light-ble": { rssi: DIRECT_MIN_RSSI }, "gateway-1": { rssi: -40 } });
+  const r = await w.router.open(LIGHT, [B1]);
+  assert.equal(r.via, null);
+  assert.deepEqual(w.log, [["connect", "light-ble", undefined]], "no wait, normal timeout");
+
+  // strong but failing: then the gateways
+  const f = world({ "light-ble": { rssi: -60, fail: new Error("gone") }, "gateway-1": {} });
+  assert.equal((await f.router.open(LIGHT, [B1])).via, B1);
+  assert.deepEqual(connects(f.log), ["light-ble", "gateway-1"]);
+});
+
+test("route: a weak direct signal goes after the gateways (short timeout)", async () => {
+  const w = world({ "light-ble": { rssi: DIRECT_MIN_RSSI - 1 }, "gateway-1": {} });
+  assert.equal((await w.router.open(LIGHT, [B1])).via, B1);
+  assert.deepEqual(connects(w.log), ["gateway-1"]);
+
+  const f = world({ "light-ble": { rssi: -95 }, "gateway-1": { route: "not_found" } });
+  const r = await f.router.open(LIGHT, [B1]);
+  assert.equal(r.via, null);
+  assert.deepEqual(connects(f.log), ["gateway-1", "light-ble"]);
+  assert.deepEqual(f.log.at(-1), ["connect", "light-ble", { connectTimeoutMs: SHORT_CONNECT_MS }]);
+  assert.ok(!f.log.some((e) => e[0] === "wait" && e[1] === "light-ble"), "no advertisement wait");
+});
+
+test("route: gateways go strongest first, unknown ones after (the remembered one first, then stored order)", async () => {
+  assert.deepEqual(orderGateways([B1, B2, B3], (b) => ({ "gateway-2": -70, "gateway-3": -50 })[b] ?? null, null), [B3, B2, B1]);
+  assert.deepEqual(orderGateways([B1, B2, B3], () => null, "gw-id-3"), [B3, B1, B2]);
+  assert.deepEqual(orderGateways([B1, B2, B3], (b) => (b === "gateway-2" ? -90 : null), "gw-id-3"), [B2, B3, B1]);
+  assert.deepEqual(orderGateways([B1, B2], (b) => -60, null), [B1, B2], "equal signals keep the stored order");
+
+  const w = world({ "light-ble": { rssi: -99 }, "gateway-1": { rssi: -80, route: "not_found" }, "gateway-2": { rssi: -50, route: "not_found" }, "gateway-3": {} });
+  const r = await w.router.open(LIGHT, [B1, B2, B3]);
+  assert.equal(r.via, B3);
+  assert.deepEqual(connects(w.log), ["gateway-2", "gateway-1", "gateway-3"]);
+});
+
+test("route: without a known signal the order is exactly today's", async () => {
+  // memory gateway, then direct with the advertisement wait, then the other gateways in stored order
+  const devices = { "light-ble": { seen: true, fail: new Error("gone") }, "gateway-1": {}, "gateway-2": { route: "not_found" } };
+  const w = world(devices);
+  w.router.remember(LIGHT.dev_id, "gw-id-2");
+  const r = await w.router.open(LIGHT, [B1, B2]);
+  assert.equal(r.via, B1);
+  assert.deepEqual(w.log.map((e) => e.slice(0, 2)), [["connect", "gateway-2"], ["wait", "light-ble"], ["connect", "light-ble"], ["connect", "gateway-1"]]);
+});
+
+test("route: a weak signal seen in the advertisement wait moves direct behind the gateways", async () => {
+  const w = world({ "light-ble": { seen: true, rssiAfterWait: -92 }, "gateway-1": {} });
+  assert.equal((await w.router.open(LIGHT, [B1])).via, B1);
+  assert.deepEqual(connects(w.log), ["gateway-1"]);
+
+  const f = world({ "light-ble": { seen: true, rssiAfterWait: -92 }, "gateway-1": { route: "unreachable" } });
+  const r = await f.router.open(LIGHT, [B1]);
+  assert.equal(r.via, null);
+  assert.deepEqual(connects(f.log), ["gateway-1", "light-ble"]);
+  assert.deepEqual(f.log.at(-1), ["connect", "light-ble", { connectTimeoutMs: SHORT_CONNECT_MS }]);
+
+  // without gateways the signal changes nothing
+  const n = world({ "light-ble": { seen: true, rssi: -99 } });
+  assert.deepEqual((await n.router.open(LIGHT, [])).via, null);
+  assert.deepEqual(n.log, [["wait", "light-ble", ADVERT_WAIT_MS], ["connect", "light-ble", undefined]]);
+});
+
+test("route: the memory keeps the gateway id, not its Bluetooth id", async () => {
+  const w = world({ "light-ble": { seen: false }, "gateway-1": {} });
+  await w.router.open(LIGHT, [B1]);
+  assert.equal(w.router.memory.get(LIGHT.dev_id), "gw-id-1");
+  // the same gateway under a new Bluetooth id (a new browser permission) is still the remembered one
+  const moved = { ...B1, ble_id: "gateway-1b" };
+  const v = world({ "light-ble": { seen: false }, "gateway-1b": {}, "gateway-2": {} });
+  v.router.remember(LIGHT.dev_id, "gw-id-1");
+  assert.equal((await v.router.open(LIGHT, [B2, moved])).via, moved);
+  assert.deepEqual(connects(v.log), ["gateway-1b"]);
+});
+
+/* ---- the home list */
+
+const L = (dev_id, name, ble_id) => ({ dev_id, name, ble_id, role: "admin" });
+
+test("homeList: ble, gateway, weak ble, checking, none, old; then the new lights (never a stored one)", () => {
+  const lights = [L("d1", "Alpha", "b1"), L("d2", "Bravo", "b2"), L("d3", "Charlie", "b3"), L("d4", "Delta", "b4"), L("d5", "Echo", "b5")];
+  const rssi = { b1: -60, b2: -95, b3: -95 };
+  const rssiOf = (b) => (b in rssi ? rssi[b] : null);
+  const NOW = 1000000;
+  const lan = {
+    at: NOW - 1000,
+    lights: [
+      { dev: "d2", name: "Bravo", olp: true },
+      { dev: "d5", name: "Echo", olp: false },
+      { dev: "n1", name: "Zulu", olp: true },
+      { dev: "n2", olp: false },
+      { dev: "d1", name: "Alpha", olp: true },
+      { dev: "n1", name: "Zulu again", olp: true },
+    ],
+  };
+  const rows = homeList(lights, lan, rssiOf, { watching: true, now: NOW });
+  assert.deepEqual(rows.map((r) => [r.kind, r.kind === "light" ? r.light.dev_id : r.dev, r.reach, r.old]), [
+    ["light", "d1", "ble", false],      // strong signal wins over the gateway
+    ["light", "d2", "gateway", false],  // weak, but on the Wi-Fi
+    ["light", "d3", "ble", false],      // weak and not on the Wi-Fi
+    ["light", "d4", "none", false],     // watching works and nothing came
+    ["light", "d5", "none", true],      // on the Wi-Fi without a LAN link
+    ["new", "n2", undefined, true],
+    ["new", "n1", undefined, false],
+  ]);
+  assert.equal(rows.find((r) => r.dev === "n2").name, "n2", "no name: the id");
+  assert.equal(rows.find((r) => r.dev === "n1").name, "Zulu", "the first answer");
+  assert.ok(!rows.some((r) => r.kind === "new" && lights.some((l) => l.dev_id === r.dev)));
+
+  const checking = homeList(lights, null, rssiOf, { checking: true, watching: true, now: NOW });
+  assert.deepEqual(checking.map((r) => r.reach), ["ble", "ble", "ble", "checking", "checking"]);
+  assert.deepEqual(homeList([], { at: NOW, lights: "bad" }, rssiOf, { now: NOW }), []);
+});
+
+test("homeList: where watching does not work, a light without a signal is unknown, never 'not found'", () => {
+  const lights = [L("d1", "Alpha", "b1"), L("d2", "Bravo", "b2")];
+  const none = () => null;
+  // no gateways, a browser without watchAdvertisements (or Android delivering nothing): the role only, as before
+  assert.deepEqual(homeList(lights, null, none).map((r) => r.reach), ["unknown", "unknown"]);
+  assert.deepEqual(homeList(lights, null, none, { watching: false }).map((r) => r.reach), ["unknown", "unknown"]);
+  // the gateway's answer still counts
+  const lan = { at: 5000, lights: [{ dev: "d2", name: "Bravo", olp: true }] };
+  assert.deepEqual(homeList(lights, lan, none, { now: 6000 }).map((r) => r.reach), ["unknown", "gateway"]);
+  // once advertisements came, a silent light is not found right now
+  assert.deepEqual(homeList(lights, null, none, { watching: true }).map((r) => r.reach), ["none", "none"]);
+});
+
+test("homeList: a gateway.lan answer older than 2 minutes is ignored", () => {
+  const lights = [L("d1", "Alpha", "b1")];
+  const lan = { at: 0, lights: [{ dev: "d1", name: "Alpha", olp: true }, { dev: "n1", name: "New", olp: true }] };
+  const at = (now) => homeList(lights, lan, () => null, { watching: true, now }).map((r) => [r.kind, r.reach]);
+  assert.deepEqual(at(LAN_MAX_AGE_MS), [["light", "gateway"], ["new", undefined]]);
+  assert.deepEqual(at(LAN_MAX_AGE_MS + 1), [["light", "none"]], "stale: no gateway state, no new lights");
+  assert.equal(LAN_MAX_AGE_MS, 120000);
+  assert.deepEqual(homeList(lights, { lights: lan.lights }, () => null, { watching: true }).map((r) => r.reach), ["none"], "an answer without at is ignored");
 });

@@ -1,8 +1,8 @@
 /*
  * Messages of the phones (see ../../README.md "Messages"): kind 0x10 control messages are answered here
- * (gateway.hello, gateway.route), kinds 0x01 and 0x02 go byte for byte to the routed light over TCP as LAN frames
- * ([len u16 BE][message], olp_lan_frame.h), every LAN frame from the light of kind 0x01 or 0x02 goes back as one
- * Bluetooth message (any other kind is dropped).
+ * (gateway.hello, gateway.route, gateway.lan, gateway.wifi.*), kinds 0x01 and 0x02 go byte for byte to the routed
+ * light over TCP as LAN frames ([len u16 BE][message], olp_lan_frame.h), every LAN frame from the light of kind 0x01
+ * or 0x02 goes back as one Bluetooth message (any other kind is dropped).
  * No parsing of forwarded messages, no keys of the light.
  *
  * One route per Bluetooth connection (slot, gen). It ends with either side: the end of the TCP connection ends the
@@ -20,9 +20,9 @@
 #define GW_KIND_SEALED 0x02u
 #define GW_KIND_GATEWAY 0x10u
 
-/** Start the route tasks. name is the gateway's name for gateway.hello (kept, not copied). Call once, before
- *  gw_gatt_start(). */
-esp_err_t gw_route_start(const char *name);
+/** Start the route tasks. name and id (12 hex digits, gw_hex_id) are the gateway's for gateway.hello and gateway.lan
+ *  (kept, not copied). Call once, before gw_gatt_start(). */
+esp_err_t gw_route_start(const char *name, const char *id);
 
 /** A complete message from the phone of (slot, gen); copied. NimBLE host task; never blocks. */
 void gw_route_submit(int slot, uint32_t gen, const uint8_t *msg, size_t len);
