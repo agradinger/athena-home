@@ -1,4 +1,4 @@
-# smarthome
+# athena-home
 
 Home-built smart home: own devices (ESP32) and later an own server.
 
