@@ -1014,7 +1014,7 @@ CONFIG_OUTDOOR_LIGHT_PAIR_RUNS=3
 # default:
 CONFIG_OUTDOOR_LIGHT_PAIR_MIN_RSSI=-75
 # default:
-CONFIG_OUTDOOR_LIGHT_FW_URL="https://agradinger.github.io/smarthome/fw/"
+CONFIG_OUTDOOR_LIGHT_FW_URL="https://agradinger.github.io/athena-home/fw/"
 # end of Outdoor Light
 
 #

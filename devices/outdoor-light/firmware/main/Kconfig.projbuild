@@ -125,7 +125,7 @@ menu "Outdoor Light"
 
     config OUTDOOR_LIGHT_FW_URL
         string "Firmware update address (app updates over Wi-Fi)"
-        default "https://agradinger.github.io/smarthome/fw/"
+        default "https://agradinger.github.io/athena-home/fw/"
         help
             Base address of the published firmware (GitHub Pages, fw/ of the app). fw.fetch downloads
             <base>outdoor-light.json (the signed manifest) and <base>OutdoorLight-r<seq>.bin from here; the address

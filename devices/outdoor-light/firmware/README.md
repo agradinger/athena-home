@@ -298,7 +298,7 @@ If a rejected upload ends with "Connection lost", the file was wrong. A local, u
   unchanged ("bad_signature"). If this firmware cannot check signatures at all (the built-in key or ECDSA in the
   build is broken), it answers `no_verify` and installs nothing; then only the web upload helps.
 - **With Wi-Fi** (directly or through a gateway): the light downloads the manifest and the image itself over HTTPS
-  from `CONFIG_OUTDOOR_LIGHT_FW_URL` (menuconfig, default `https://agradinger.github.io/smarthome/fw/`, the server
+  from `CONFIG_OUTDOOR_LIGHT_FW_URL` (menuconfig, default `https://agradinger.github.io/athena-home/fw/`, the server
   certificate checked against the built-in certificate bundle); the address never comes from the request. The light
   does not follow redirects: the address must answer both files with 200 directly (a Pages custom domain that
   redirects from github.io breaks it; then set the final address). Only after
