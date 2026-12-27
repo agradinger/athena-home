@@ -5,7 +5,7 @@ import { bleReason, bleSupported, chooseGateway, chooseGatewayNamed, chooseLight
 import { GATEWAY_SETTINGS, gatewayRequester } from "./lib/gateway.js";
 import { PAIR_TIMEOUT_MS, PairingRun } from "./lib/pairing.js";
 import { layout } from "./lib/patterns.js";
-import { GATEWAY_ADVERT_WAIT_MS, LAN_MAX_AGE_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "./lib/route.js";
+import { GATEWAY_ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, homeList, lanFresh, orderGateways, routeThrough } from "./lib/route.js";
 import { LEGACY, adoptGateway, deleteGateway, deleteLight, gatewaysToDrop, listGateways, listLights, putLight } from "./lib/store.js";
 import { ManifestCache, Updater, checkText, fetchManifest, updateHint, versionText } from "./lib/update.js";
 
@@ -67,7 +67,7 @@ const HOME_WATCH_MS = 5000; // the home list watches the advertisements this lon
 const HOME_REFRESH_MS = 15000; // and looks again at most this often
 const SNAPSHOT_TRIES = 2; // gateways asked for gateway.lan, one after the other
 // "unknown": the browser does not watch advertisements here, so nothing is known: the role only, as before
-const REACH = { ble: "Bluetooth", gateway: "via gateway", none: "not found right now", checking: "…", unknown: "" };
+const REACH = { ble: "Bluetooth", gateway: "via gateway", near: "near the gateway, no Wi-Fi", none: "not found right now", checking: "…", unknown: "" };
 
 let client = null; // connected Client
 let current = null; // the stored light on the light screen
@@ -78,7 +78,7 @@ let sender = null;
 let pairRun = null;
 let pairTick = null;
 let flowId = 0; // increases whenever the user leaves a flow; stale async steps check it
-let lan = null; // the last gateway.lan answer of this page session: {at, lights, gateways} (homeList: 2 min)
+let lan = null; // the last gateway.lan answer of this page session: {at, lights, gateways, near} (lanFresh: 2 min per entry)
 let homeAt = 0; // when the home list last looked for the devices
 let homeRun = null; // the running home refresh: {flow, ctrl}
 let homeLost = false; // devices are stored, but the browser handed out none of them: show Reconnect
@@ -245,6 +245,7 @@ function keepLan(d) {
     at: Date.now(),
     lights: d && Array.isArray(d.lights) ? d.lights : [],
     gateways: d && Array.isArray(d.gateways) ? d.gateways : [],
+    near: d && Array.isArray(d.near) ? d.near : [],
   };
 }
 
@@ -260,7 +261,6 @@ function renderHome(lights, gateways, checking, status) {
   const box = $("tiles");
   box.replaceChildren();
   const rows = homeList(lights, lan, rssiOf, { checking, watching: watchingWorks() });
-  const freshLan = lan && Date.now() - lan.at <= LAN_MAX_AGE_MS ? lan.lights : [];
   for (const r of rows) {
     const t = document.createElement("button");
     t.type = "button";
@@ -273,14 +273,14 @@ function renderHome(lights, gateways, checking, status) {
       t.dataset.devId = r.light.dev_id;
       n.textContent = r.light.name; // names come from the light: never innerHTML
       const reach = REACH[r.reach] ? " · " + REACH[r.reach] : "";
-      const onLan = freshLan.find((l) => l && l.dev === r.light.dev_id);
-      const hint = updateHint(r.light, onLan, manifests.value) ? " · Update available" : "";
+      const hint = updateHint(r.light, r.lan, manifests.value) ? " · Update available" : "";
       st.textContent = roleName(r.light) + reach + (r.old ? " · update the light to use a gateway" : "") + hint;
       t.onclick = () => openLight(r.light);
     } else {
       t.dataset.newDev = r.dev;
       n.textContent = r.name;
-      st.textContent = "New · pair it next to the light" + (r.old ? " · update the light to use a gateway" : "");
+      st.textContent = (r.near ? "New · near the gateway · pair it next to the light" : "New · pair it next to the light") +
+        (r.old ? " · update the light to use a gateway" : "");
       t.onclick = addLight; // pairing is always direct: the chooser, next to the light
     }
     t.append(n, st);
@@ -503,7 +503,7 @@ async function showPeers(c, gw, flow) {
   const known = new Set(stored.map((g) => g.id));
   const box = $("gateway_peers");
   box.replaceChildren();
-  for (const p of lan.gateways) {
+  for (const p of lanFresh(lan).gateways) {
     if (!p || typeof p.id !== "string" || typeof p.name !== "string" || !p.name || known.has(p.id) || p.id === gw.id) continue;
     const row = document.createElement("div");
     row.className = "gateway-row";

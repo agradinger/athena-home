@@ -12,7 +12,10 @@ export const ADVERT_WAIT_MS = 6000;
 export const SHORT_CONNECT_MS = 8000;
 export const GATEWAY_ADVERT_WAIT_MS = 3000;
 export const DIRECT_MIN_RSSI = -85; // dBm: a weaker light goes through a gateway first
-export const LAN_MAX_AGE_MS = 120000; // an older gateway.lan answer is no longer shown
+export const LAN_MAX_AGE_MS = 120000; // a gateway.lan entry the gateway saw longer ago is no longer shown
+// ... for a light only heard over Bluetooth (near): the gateway keeps those 160 s (scans miss), plus one 30 s round
+// as for the others (90 s + 30 s)
+export const LAN_NEAR_MAX_AGE_MS = 190000;
 
 // Gateways in the order to try: a known RSSI first, strongest first; then those without one, the one in
 // preferredId first, then in the given order.
@@ -29,22 +32,46 @@ export function orderGateways(gateways, rssiOf, preferredId) {
   return [...known, ...unknown].map((x) => x.g);
 }
 
-/* The home list (pure): one row per stored light, then the lights a gateway saw on the Wi-Fi that are not stored.
- *   lights   the stored lights; lan: null (no gateway answer yet) or {at, lights:[{dev, name, olp, fw?}]}; an answer
- *            older than LAN_MAX_AGE_MS (or without at) is ignored
+// The fresh entries of a gateway.lan answer lan = {at, lights, gateways, near}: an entry was seen by the gateway at
+// lan.at - age * 1000 (age missing or not a number >= 0: 0, as from an older gateway) and counts while now minus that
+// is at most LAN_MAX_AGE_MS (near: LAN_NEAR_MAX_AGE_MS). Without a numeric lan.at nothing is fresh. Returns
+// {lights, gateways, near} (arrays).
+export function lanFresh(lan, now = Date.now()) {
+  const out = { lights: [], gateways: [], near: [] };
+  if (!lan || typeof lan.at !== "number") return out;
+  const fresh = (maxAge) => (e) => {
+    if (!e || typeof e !== "object") return false;
+    const age = typeof e.age === "number" && Number.isFinite(e.age) && e.age >= 0 ? e.age : 0;
+    return now - (lan.at - age * 1000) <= maxAge;
+  };
+  for (const k of Object.keys(out)) {
+    if (Array.isArray(lan[k])) out[k] = lan[k].filter(fresh(k === "near" ? LAN_NEAR_MAX_AGE_MS : LAN_MAX_AGE_MS));
+  }
+  return out;
+}
+
+/* The home list (pure): one row per stored light, then the lights a gateway saw on the Wi-Fi or heard over Bluetooth
+ * that are not stored.
+ *   lights   the stored lights; lan: null (no gateway answer yet) or {at, lights:[{dev, name, olp, fw?, age?}],
+ *            near:[{dev, name, rssi, age?}]}; only its fresh entries count (lanFresh)
  *   rssiOf   ble_id -> dBm or null
  *   opts     checking: the search still runs (unknown lights read "checking"); watching: advertisements came in this
  *            session, so a light without a signal is really not in range; now: the time (ms)
- * Rows: {kind:"light", light, reach, old} with reach "ble" (signal at DIRECT_MIN_RSSI or better), "gateway" (on the
- * gateway's Wi-Fi with a LAN link), "ble" (a weaker signal, not on the Wi-Fi), "checking", "none" (watching works and
- * nothing came) or "unknown" (watching does not work here: nothing is known); old: on the Wi-Fi without a LAN link
- * (firmware too old for a gateway). And {kind:"new", dev, name, old} for an unpaired light. */
+ * Rows: {kind:"light", light, reach, old, lan} with reach "ble" (signal at DIRECT_MIN_RSSI or better), "gateway" (on
+ * the gateway's Wi-Fi with a LAN link), "ble" (a weaker signal, not on the Wi-Fi), "near" (no signal here, not on the
+ * Wi-Fi, but the gateway hears it over Bluetooth), "checking", "none" (watching works and nothing came) or "unknown"
+ * (watching does not work here: nothing is known); old: on the Wi-Fi without a LAN link (firmware too old for a
+ * gateway); lan: its fresh gateway.lan light entry or null. And {kind:"new", dev, name, old, near} for an unpaired
+ * light (near: the gateway only hears it over Bluetooth). */
 export function homeList(lights, lan, rssiOf, { checking = false, watching = false, now = Date.now() } = {}) {
-  const fresh = lan && typeof lan.at === "number" && now - lan.at <= LAN_MAX_AGE_MS ? lan : null;
-  const seen = new Map();
-  for (const l of (fresh && Array.isArray(fresh.lights) ? fresh.lights : [])) {
-    if (l && typeof l.dev === "string" && l.dev && !seen.has(l.dev)) seen.set(l.dev, l);
-  }
+  const fresh = lanFresh(lan, now);
+  const byDev = (list) => {
+    const m = new Map();
+    for (const l of list) if (typeof l.dev === "string" && l.dev && !m.has(l.dev)) m.set(l.dev, l);
+    return m;
+  };
+  const seen = byDev(fresh.lights);
+  const near = byDev(fresh.near);
   const stored = new Set();
   const rows = [];
   for (const light of [...lights].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -55,13 +82,16 @@ export function homeList(lights, lan, rssiOf, { checking = false, watching = fal
     if (r !== null && r !== undefined && r >= DIRECT_MIN_RSSI) reach = "ble";
     else if (onLan && onLan.olp === true) reach = "gateway";
     else if (r !== null && r !== undefined) reach = "ble";
+    else if (near.has(light.dev_id) && !onLan) reach = "near"; // "near" means not on the Wi-Fi
     else reach = checking ? "checking" : watching ? "none" : "unknown";
-    rows.push({ kind: "light", light, reach, old: !!onLan && onLan.olp === false });
+    rows.push({ kind: "light", light, reach, old: !!onLan && onLan.olp === false, lan: onLan || null });
   }
-  const unpaired = [...seen.values()].filter((l) => !stored.has(l.dev));
-  unpaired.sort((a, b) => String(a.name || a.dev).localeCompare(String(b.name || b.dev)));
-  for (const l of unpaired) {
-    rows.push({ kind: "new", dev: l.dev, name: typeof l.name === "string" && l.name ? l.name : l.dev, old: l.olp === false });
+  const unpaired = [...seen.values()].filter((l) => !stored.has(l.dev)).map((l) => ({ l, near: false }));
+  for (const l of near.values()) if (!stored.has(l.dev) && !seen.has(l.dev)) unpaired.push({ l, near: true });
+  const label = (l) => (typeof l.name === "string" && l.name ? l.name : l.dev);
+  unpaired.sort((a, b) => String(label(a.l)).localeCompare(String(label(b.l))));
+  for (const { l, near: isNear } of unpaired) {
+    rows.push({ kind: "new", dev: l.dev, name: label(l), old: !isNear && l.olp === false, near: isNear });
   }
   return rows;
 }

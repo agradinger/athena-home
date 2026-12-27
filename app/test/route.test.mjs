@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { LightError } from "../lib/client.js";
-import { ADVERT_WAIT_MS, DIRECT_MIN_RSSI, LAN_MAX_AGE_MS, Router, SHORT_CONNECT_MS, homeList, orderGateways, routeThrough } from "../lib/route.js";
+import { ADVERT_WAIT_MS, DIRECT_MIN_RSSI, LAN_MAX_AGE_MS, LAN_NEAR_MAX_AGE_MS, Router, SHORT_CONNECT_MS, homeList, lanFresh, orderGateways, routeThrough } from "../lib/route.js";
 
 const LIGHT = { dev_id: "3c84279a1f60", name: "Balcony", ble_id: "light-ble" };
 const B1 = { id: "gw-id-1", ble_id: "gateway-1", name: "Athena Gateway 0A1B" };
@@ -394,4 +394,95 @@ test("homeList: a gateway.lan answer older than 2 minutes is ignored", () => {
   assert.deepEqual(at(LAN_MAX_AGE_MS + 1), [["light", "none"]], "stale: no gateway state, no new lights");
   assert.equal(LAN_MAX_AGE_MS, 120000);
   assert.deepEqual(homeList(lights, { lights: lan.lights }, () => null, { watching: true }).map((r) => r.reach), ["none"], "an answer without at is ignored");
+});
+
+/* ---- the gateway's background search: near and age */
+
+const reachOf = (rows) => rows.filter((r) => r.kind === "light").map((r) => [r.light.dev_id, r.reach]);
+const newOf = (rows) => rows.filter((r) => r.kind === "new").map((r) => [r.dev, r.name, r.near, r.old]);
+
+test("homeList near: a stored light only heard by the gateway reads near", () => {
+  const NOW = 1000000;
+  const lights = [L("d1", "Alpha", "b1")];
+  const lan = { at: NOW, lights: [], near: [{ dev: "d1", name: "Alpha", rssi: -70, age: 3 }] };
+  assert.deepEqual(reachOf(homeList(lights, lan, () => null, { watching: true, now: NOW })), [["d1", "near"]]);
+  assert.deepEqual(reachOf(homeList(lights, lan, () => null, { checking: true, now: NOW })), [["d1", "near"]], "near beats checking");
+  assert.deepEqual(reachOf(homeList(lights, lan, () => null, { now: NOW })), [["d1", "near"]], "near beats unknown");
+});
+
+test("homeList near: the Wi-Fi with a LAN link beats near, a phone signal beats both", () => {
+  const NOW = 1000000;
+  const lights = [L("d1", "Alpha", "b1")];
+  const lan = { at: NOW, lights: [{ dev: "d1", name: "Alpha", olp: true }], near: [{ dev: "d1", name: "Alpha", rssi: -60 }] };
+  assert.deepEqual(reachOf(homeList(lights, lan, () => null, { watching: true, now: NOW })), [["d1", "gateway"]]);
+  assert.deepEqual(reachOf(homeList(lights, lan, () => -60, { watching: true, now: NOW })), [["d1", "ble"]], "strong phone signal");
+  const nearOnly = { at: NOW, lights: [], near: lan.near };
+  assert.deepEqual(reachOf(homeList(lights, nearOnly, () => -95, { watching: true, now: NOW })), [["d1", "ble"]], "weak phone signal beats near");
+  // on the Wi-Fi without a LAN link and near: not "near" (that means no Wi-Fi), still old
+  const old = { at: NOW, lights: [{ dev: "d1", name: "Alpha", olp: false }], near: lan.near };
+  const rows = homeList(lights, old, () => null, { watching: true, now: NOW });
+  assert.deepEqual(reachOf(rows), [["d1", "none"]]);
+  assert.equal(rows[0].old, true);
+});
+
+test("homeList near: new rows say whether the light is only near the gateway", () => {
+  const NOW = 1000000;
+  const lan = {
+    at: NOW,
+    lights: [{ dev: "n1", name: "Wifi", olp: true }, { dev: "n3", name: "Both", olp: false }],
+    near: [{ dev: "n2", name: "Bt", rssi: -80 }, { dev: "n3", name: "Both", rssi: -70 }, { dev: "n4", rssi: -90 }, { dev: "d1", name: "Alpha" }],
+  };
+  const rows = homeList([L("d1", "Alpha", "b1")], lan, () => null, { watching: true, now: NOW });
+  assert.deepEqual(newOf(rows), [
+    ["n3", "Both", false, true], // on the Wi-Fi and near: a Wi-Fi row
+    ["n2", "Bt", true, false],
+    ["n4", "n4", true, false], // no name: the id
+    ["n1", "Wifi", false, false],
+  ]);
+  assert.ok(!rows.some((r) => r.kind === "new" && r.dev === "d1"), "a stored light is never new");
+});
+
+test("homeList age: an entry counts 2 minutes after the gateway saw it, without age from the answer", () => {
+  const AT = 1000000;
+  const lights = [L("d1", "Alpha", "b1"), L("d2", "Bravo", "b2")];
+  const lan = {
+    at: AT,
+    lights: [{ dev: "d1", name: "Alpha", olp: true, age: 100 }, { dev: "d2", name: "Bravo", olp: true }],
+    near: [{ dev: "n1", name: "Old", age: 165 }, { dev: "n2", name: "Fresh", age: 100 }],
+  };
+  const rows = homeList(lights, lan, () => null, { watching: true, now: AT + 30000 });
+  assert.deepEqual(reachOf(rows), [["d1", "none"], ["d2", "gateway"]], "age 100 s, answered 30 s ago: stale");
+  assert.deepEqual(newOf(rows), [["n2", "Fresh", true, false]], "near: 190 s, age 100 + 30 s still counts, 165 + 30 not");
+  assert.equal(rows[0].lan, null);
+  assert.equal(rows[1].lan, lan.lights[1], "the row carries its fresh entry (update hint)");
+  // without age: as before, the answer's time
+  const plain = { at: AT, lights: [{ dev: "d1", name: "Alpha", olp: true }] };
+  assert.deepEqual(reachOf(homeList(lights, plain, () => null, { watching: true, now: AT + LAN_MAX_AGE_MS })), [["d1", "gateway"], ["d2", "none"]]);
+  assert.deepEqual(reachOf(homeList(lights, plain, () => null, { watching: true, now: AT + LAN_MAX_AGE_MS + 1 })), [["d1", "none"], ["d2", "none"]]);
+  // a bad age counts as 0
+  const bad = { at: AT, lights: [{ dev: "d1", olp: true, age: -5 }, { dev: "d2", olp: true, age: "9" }] };
+  assert.deepEqual(reachOf(homeList(lights, bad, () => null, { watching: true, now: AT + 1000 })), [["d1", "gateway"], ["d2", "gateway"]]);
+});
+
+test("lanFresh: stale gateways are dropped, an answer without at has nothing fresh", () => {
+  const AT = 1000000;
+  const lan = { at: AT, lights: [], gateways: [{ id: "g1", name: "Old", age: 100 }, { id: "g2", name: "New", age: 1 }, { id: "g3", name: "Plain" }, null] };
+  assert.deepEqual(lanFresh(lan, AT + 30000).gateways.map((g) => g.id), ["g2", "g3"]);
+  assert.deepEqual(lanFresh(lan, AT + LAN_MAX_AGE_MS + 1).gateways, []);
+  assert.deepEqual(lanFresh({ gateways: lan.gateways }, AT), { lights: [], gateways: [], near: [] });
+  assert.deepEqual(lanFresh(null, AT), { lights: [], gateways: [], near: [] });
+  assert.deepEqual(lanFresh({ at: AT, near: "bad" }, AT).near, []);
+});
+
+test("lanFresh: a light near the gateway counts 190 s, longer than the gateway keeps it (160 s)", () => {
+  const AT = 1000000;
+  assert.equal(LAN_NEAR_MAX_AGE_MS, 190000);
+  const lan = { at: AT, lights: [{ dev: "d1", olp: true }], gateways: [{ id: "g1", name: "G" }], near: [{ dev: "d1", name: "Alpha" }] };
+  const at = (now) => Object.entries(lanFresh(lan, now)).map(([k, v]) => [k, v.length]);
+  assert.deepEqual(at(AT + LAN_MAX_AGE_MS + 1), [["lights", 0], ["gateways", 0], ["near", 1]]);
+  assert.deepEqual(at(AT + LAN_NEAR_MAX_AGE_MS), [["lights", 0], ["gateways", 0], ["near", 1]]);
+  assert.deepEqual(at(AT + LAN_NEAR_MAX_AGE_MS + 1), [["lights", 0], ["gateways", 0], ["near", 0]]);
+  // a stored light last heard 155 s ago (gateway age) in an answer of 10 s ago still reads near
+  const old = { at: AT, near: [{ dev: "d1", name: "Alpha", age: 155 }] };
+  assert.deepEqual(homeList([L("d1", "Alpha", "b1")], old, () => null, { watching: true, now: AT + 10000 }).map((r) => r.reach), ["near"]);
 });

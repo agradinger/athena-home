@@ -80,14 +80,18 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
   looks for every stored light and gateway without a chooser, watches their advertisements for 5 s, and asks **one**
   gateway (the strongest, at most 2 tries) for the lights and gateways on its Wi-Fi (`gateway.lan`; the connection
   ends right after). Each paired light then reads "Admin · Bluetooth" (signal -85 dBm or better, or weaker and not
-  on the gateway's Wi-Fi), "Admin · via gateway" (on the gateway's Wi-Fi), "Admin · not found right now", or
+  on the gateway's Wi-Fi), "Admin · via gateway" (on the gateway's Wi-Fi), "Admin · near the gateway, no Wi-Fi"
+  (no signal at the phone, not on the Wi-Fi, but the gateway hears it over Bluetooth: open it next to the light),
+  "Admin · not found right now", or
   "Admin · …" while it checks ("User · …" on user phones). "Not found right now" shows only once an advertisement came in this session (the browser watches
   advertisements); where watching does not work (no `watchAdvertisements`, or Android delivering nothing) a light
-  without a known signal reads just "Admin" as before. A gateway's answer counts for 2 minutes. A light whose
+  without a known signal reads just "Admin" as before. Each entry of a gateway's answer counts for 2 minutes after
+  the gateway last saw it (the answer's time minus the entry's `age`; an entry without `age` counts from the answer),
+  a light near the gateway for 190 s (the gateway keeps those 160 s, as its scans can miss a light). A light whose
   firmware has no gateway link adds "· update the light to use a gateway". Lights on the
-  Wi-Fi that this phone has not paired show as "New · pair it next to the light": a tap starts **Add a light** (the
-  chooser; pairing is always direct, next to the light). Only lights on the Wi-Fi show up this way: a light without
-  Wi-Fi needs **Add a light** next to it.
+  Wi-Fi that this phone has not paired show as "New · pair it next to the light", lights the gateway only hears over
+  Bluetooth as "New · near the gateway · pair it next to the light": a tap starts **Add a light** (the chooser;
+  pairing is always direct, next to the light).
 - **Reconnect:** when lights or gateways are stored but the browser hands out none of them (it does not remember
   devices between visits, e.g. Edge, or Chrome without the flag below), home shows a banner with **Reconnect**. It
   opens the chooser once: a gateway brings back every light it reaches over Wi-Fi, a paired light is found again
@@ -245,8 +249,10 @@ the full 16 KB log stays on the web page (`/api/log`).
 **Gateway and LAN link** (see the [BLE gateway](../devices/gateway/README.md)). The gateway has its own GATT service
 `e42c0011-3a56-4cf2-afc4-d02c9b039f77` (RX `…0012…`, TX `…0013…`) with the same packet framing. Message kind
 `0x10` + plain JSON is a gateway control message (`gateway.hello` with the gateway's `id`, `gateway.route{dev}` →
-`{dev, name}`, `gateway.lan` → `{lights:[{dev, name, olp, fw?}], gateways:[{id, name}], more?}` (mDNS only, the
-gateway never parses OLP1), `gateway.wifi.scan`, `gateway.wifi.set{ssid, box}`, `gateway.wifi.forget`; see the gateway README), answered by the
+`{dev, name}`, `gateway.lan` → `{lights:[{dev, name, olp, fw?, age}], gateways:[{id, name, age}],
+near:[{dev, name, rssi, age}], more?}` (from the gateway's own background search over mDNS and Bluetooth
+advertisements, `age` in seconds; the gateway never parses OLP1), `gateway.wifi.scan`,
+`gateway.wifi.set{ssid, box}`, `gateway.wifi.forget`; see the gateway README), answered by the
 gateway and never forwarded; kinds `0x01` and `0x02` go byte for byte to the routed light and back. Errors of the
 gateway itself carry `source: "gateway"` in the app and have their own wording (e.g. `busy`: this gateway connection
 is already routed; `timeout`: the gateway did not answer). Between gateway and light each message travels over TCP (port 4280, TXT `olp` of

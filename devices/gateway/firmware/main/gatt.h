@@ -5,6 +5,9 @@
  * packets as in lamp_ble_frame.h. At most CONFIG_BT_NIMBLE_MAX_CONNECTIONS phones. Each connection lives in a slot
  * (0..GW_GATT_SLOTS-1) with a generation that changes with every connection, so a late message never reaches the
  * next phone. Complete messages go to gw_route_submit(); the gateway never parses them here.
+ *
+ * Brief scans (gw_gatt_scan) hear the lights: their connectable advertisements go to gw_route_ble_seen(), scan
+ * responses with a name to gw_route_ble_name(). Advertising keeps running during a scan.
  */
 #pragma once
 
@@ -40,3 +43,11 @@ void gw_gatt_end(int slot, uint32_t gen);
 
 /** RSSI of the connection (slot, gen) in dBm; false if it is gone or the controller has no value. */
 bool gw_gatt_rssi(int slot, uint32_t gen, int8_t *rssi);
+
+/**
+ * Scan for ms milliseconds (active, interval and window 100 ms: all the time, every report) for the lights'
+ * advertisements; returns at once, the scan ends by itself. Any task. A scan that already runs and a host that is not
+ * synced yet are silent no-ops.
+ * @return true if a scan started
+ */
+bool gw_gatt_scan(uint32_t ms);

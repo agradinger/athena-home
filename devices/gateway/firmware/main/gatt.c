@@ -23,6 +23,8 @@
 #define ADV_ITVL_MAX 800         /* 500 ms */
 #define SEND_RETRY_MS 10         /* wait when the BLE buffers are full */
 #define SEND_BUDGET_MS 1000      /* longest total wait per message */
+#define SCAN_ITVL 160            /* scan: 100 ms in 0.625 ms units */
+#define SCAN_WINDOW SCAN_ITVL    /* scan the whole time while a scan runs (the coexistence still shares with Wi-Fi) */
 
 static const char *TAG = "gatt";
 
@@ -32,6 +34,7 @@ static const char *TAG = "gatt";
 static const ble_uuid128_t s_svc_uuid = GATEWAY_UUID(0x11);
 static const ble_uuid128_t s_rx_uuid = GATEWAY_UUID(0x12);
 static const ble_uuid128_t s_tx_uuid = GATEWAY_UUID(0x13);
+static const ble_uuid128_t s_light_uuid = GATEWAY_UUID(0x01); /* the light's service (outdoor-light ble.c) */
 
 /* One connected phone. Fields except reasm are shared with other tasks (gw_gatt_send() etc.): guarded by s_mux. */
 typedef struct {
@@ -52,6 +55,7 @@ static uint16_t s_tx_handle;
 static uint8_t s_own_addr_type;
 static const char *s_name;
 static atomic_bool s_advertising_logged;
+static atomic_bool s_synced; /* the host is synced and s_own_addr_type is set: scans may start */
 
 static int gap_event(struct ble_gap_event *event, void *arg);
 
@@ -138,6 +142,58 @@ static void advertise(void)
     }
 }
 
+/* ---------------------------------------------------------------- scan (NimBLE host task) */
+
+typedef struct {
+    bool light;          /* the light's service UUID is listed */
+    const uint8_t *name; /* complete or shortened local name, not terminated */
+    size_t name_len;
+} adv_info_t;
+
+/* ble_hs_adv_parse() callback for each AD structure; non-zero goes on with the next. */
+static int adv_field(const struct ble_hs_adv_field *f, void *arg)
+{
+    adv_info_t *a = arg;
+    const size_t len = f->length > 0 ? (size_t)f->length - 1 : 0; /* length counts the type byte */
+    if (f->type == BLE_HS_ADV_TYPE_COMP_UUIDS128 || f->type == BLE_HS_ADV_TYPE_INCOMP_UUIDS128) {
+        for (size_t i = 0; i + 16 <= len; i += 16) {
+            if (memcmp(f->value + i, s_light_uuid.value, 16) == 0) {
+                a->light = true;
+            }
+        }
+    } else if (f->type == BLE_HS_ADV_TYPE_COMP_NAME || f->type == BLE_HS_ADV_TYPE_INCOMP_NAME) {
+        a->name = f->value;
+        a->name_len = len;
+    }
+    return 1;
+}
+
+/* One advertising report: a light's connectable advertisement or a scan response with a name, public addresses
+ * only. The gateway never connects to what it hears here. */
+static void on_disc(const struct ble_gap_disc_desc *d)
+{
+    if (d->addr.type != BLE_ADDR_PUBLIC || d->data == NULL ||
+        (d->event_type != BLE_HCI_ADV_RPT_EVTYPE_ADV_IND && d->event_type != BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP)) {
+        return;
+    }
+    adv_info_t a;
+    memset(&a, 0, sizeof(a));
+    if (ble_hs_adv_parse(d->data, d->length_data, adv_field, &a) != 0) {
+        return; /* malformed */
+    }
+    uint8_t addr[6];
+    for (int i = 0; i < 6; i++) {
+        addr[i] = d->addr.val[5 - i]; /* NimBLE keeps the address least significant byte first */
+    }
+    if (d->event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND) {
+        if (a.light) {
+            gw_route_ble_seen(addr, d->rssi);
+        }
+    } else if (a.name != NULL && a.name_len > 0) {
+        gw_route_ble_name(addr, (const char *)a.name, a.name_len);
+    }
+}
+
 /* ---------------------------------------------------------------- GAP and GATT (NimBLE host task) */
 
 static void on_connect(uint16_t handle)
@@ -217,6 +273,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_MTU:
         ESP_LOGI(TAG, "connection %u: MTU %u", event->mtu.conn_handle, event->mtu.value);
+        return 0;
+    case BLE_GAP_EVENT_DISC:
+        on_disc(&event->disc);
+        return 0;
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        ESP_LOGD(TAG, "scan done: %d", event->disc_complete.reason);
         return 0;
     default:
         return 0;
@@ -305,11 +367,13 @@ static void on_sync(void)
         ESP_LOGE(TAG, "no BLE address: %d", rc);
         return;
     }
+    atomic_store(&s_synced, true);
     advertise();
 }
 
 static void on_reset(int reason)
 {
+    atomic_store(&s_synced, false);
     ESP_LOGW(TAG, "host reset, reason %d", reason);
 }
 
@@ -427,6 +491,24 @@ bool gw_gatt_rssi(int slot, uint32_t gen, int8_t *rssi)
         *rssi = v;
     }
     return same;
+}
+
+bool gw_gatt_scan(uint32_t ms)
+{
+    if (!atomic_load(&s_synced) || ms == 0 || ms > (uint32_t)INT32_MAX) {
+        return false;
+    }
+    struct ble_gap_disc_params params;
+    memset(&params, 0, sizeof(params)); /* general discovery, no filter list, every report (no duplicate filter) */
+    params.itvl = SCAN_ITVL;
+    params.window = SCAN_WINDOW;
+    params.passive = 0; /* active: the scan response carries the light's name */
+    params.filter_duplicates = 0;
+    const int rc = ble_gap_disc(s_own_addr_type, (int32_t)ms, &params, gap_event, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_EDISABLED) {
+        ESP_LOGW(TAG, "scan start: %d", rc);
+    }
+    return rc == 0;
 }
 
 /* ---------------------------------------------------------------- start */

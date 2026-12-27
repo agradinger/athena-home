@@ -14,7 +14,7 @@ list; the phone id and the session nonces). It cannot read, change or replay a s
 tag and the counter), and pairing over the gateway is impossible: the light answers every pairing step that comes
 over Wi-Fi with `ble_only`. Pair a phone once next to the light, then use it through the gateway.
 
-**Status:** built, not yet tested on hardware. The light's side is its LAN link (see the light's
+**Status:** built, tested on hardware since 2026-12-26 (the background search, see below: since 2026-12-27). The light's side is its LAN link (see the light's
 [firmware README](../outdoor-light/firmware/README.md#gateway-link-lan)); the gateway firmware is in
 [`firmware/`](firmware/), the app support in [`app/`](../../app/README.md).
 
@@ -29,14 +29,17 @@ over Wi-Fi with `ble_only`. Pair a phone once next to the light, then use it thr
    Settings → Wi-Fi).
 5. Open the light as always. The app takes the best route by signal: Bluetooth directly while the light's signal is
    at least -85 dBm, else the gateway with the strongest signal (the light then shows "· via gateway"). On the home
-   screen the app asks one gateway which lights and gateways are on the Wi-Fi (`gateway.lan`), so every paired light
-   shows whether it is reachable, and a new light on the Wi-Fi shows with "pair it next to the light".
+   screen the app asks one gateway which lights and gateways are on the Wi-Fi (`gateway.lan`). The gateway keeps
+   that list itself (it searches in the background, see "Background search") and also lists the lights it hears over
+   Bluetooth, so every paired light shows whether it is reachable, a light the gateway only hears over Bluetooth
+   shows "near the gateway, no Wi-Fi", and a new light shows with "pair it next to the light".
 
 **What does not work through a gateway:**
 
 - **Pairing a phone.** Pair next to the light (the app says "Pairing works only over Bluetooth, next to the light").
-- **Lights without Wi-Fi** (Bluetooth only, or still in the setup hotspot): the app says the gateway could not find
-  the light.
+- **Lights without Wi-Fi** (Bluetooth only, or still in the setup hotspot): still not reachable through a gateway
+  (the app says the gateway could not find the light). When the gateway hears such a light over Bluetooth, the home
+  list shows it as "near the gateway, no Wi-Fi"; open or pair it next to the light.
 - **Changing the gateway's Wi-Fi from far away or later:** only near the gateway, and only while no Wi-Fi is saved or
   within 10 minutes after plugging it in (see "Setup window").
 
@@ -108,6 +111,7 @@ line buffer (its full allocation, not only up to the first NUL) after each line 
 - Advertising carries the service UUID; the scan response carries the name `Athena Gateway XXXX` (XXXX: the last two
   bytes of the Bluetooth address, hex).
 - At most 2 phones at a time, preferred ATT MTU 517, transmit power +20 dBm, no Bluetooth bonding.
+- Brief scans for lights: 3 s every 30 s (see "Background search"); advertising keeps running meanwhile.
 
 ## Messages
 
@@ -126,7 +130,7 @@ The first byte of a message is its kind:
 | -------------- | -------------------------------------------------------------------------------------------------- |
 | `gateway.hello` | → `{proto:1, id, mtu, name, fw, wifi, ssid?, ip?, wifi_error?, pk, setup_open, setup_min_left}`; `mtu` is the ATT MTU of this connection (packets: `mtu − 3`); `id` the gateway's Bluetooth address as 12 lowercase hex digits (stable across restarts and a new browser permission: the app keeps each gateway once by it); `wifi` is `connected`, `connecting` or `none`; `ssid` while a network is saved, `ip` while connected; `wifi_error` (`auth`, `no_ap` or `failed`) while connecting after a failed try; `pk` the gateway's public key of this connection (below); `setup_open` whether set and forget are allowed now (without the RSSI check), `setup_min_left` the whole minutes left of the power-on window (0 when closed) |
 | `gateway.route` | `{dev}` → `{dev, name}`: connects this Bluetooth connection to the light with id `dev` (`hello.dev.id`); answered once TCP is up |
-| `gateway.lan` | → `{lights:[{dev, name, olp, fw?}], gateways:[{id, name}], more?:true}`: the lights and other gateways on the Wi-Fi, from mDNS (below); about 1.5 s |
+| `gateway.lan` | → `{lights:[{dev, name, olp, fw?, age}], gateways:[{id, name, age}], near:[{dev, name, rssi, age}], more?:true}`: the lights and other gateways on the Wi-Fi and the lights the gateway hears over Bluetooth; answers at once from its table (see "Background search"); `age` in whole seconds since the entry was last seen |
 | `gateway.wifi.scan` | → `{networks:[{ssid, rssi, secure}]}`: strongest first, each SSID once (its strongest), only valid UTF-8 names, at most 20 and within about 3.5 KB of JSON; blocks a few seconds; always allowed. A scan within 10 s after the last one finished returns that list again without scanning the radio (no error) |
 | `gateway.wifi.set` | `{ssid, box}` → `{message}`: setup window and RSSI as above; the reply comes first, then the gateway leaves the old network and connects in the background (the app reads `gateway.hello` again for the result) |
 | `gateway.wifi.forget` | → `{message}`: setup window and RSSI as above; disconnects and erases the saved network |
@@ -136,23 +140,55 @@ Wording of the errors the app shows is in `app/app.js` (`GATEWAY_MESSAGES`).
 `gateway.hello` shows the gateway's SSID and IP address to any phone in Bluetooth range, without pairing: by design,
 the app needs them before it knows the gateway, and they are no secret on the home network.
 
-`gateway.lan`: the gateway sends two mDNS PTR queries together, `_outdoor-light._tcp` (lights) and `_athena-gw._tcp`
-(gateways, see "LAN announcement"), waits 1.5 s and takes up to 32 answers of each (duplicates included), of which it keeps at most 16 different ids.
+`gateway.lan` and `gateway.hello` answer any phone in Bluetooth range, without pairing: `gateway.lan` shows the
+names, ids and firmware versions of the lights and gateways on the Wi-Fi and of the lights the gateway hears over
+Bluetooth. Accepted by design: the lights and gateways announce the same openly over mDNS and Bluetooth.
 
-- A light: `dev` = TXT `id` (1–32 bytes of valid UTF-8, else the answer is skipped), `name` = TXT `name`, else the
-  instance name (at most 64 bytes, cut at a UTF-8 character boundary; the id if neither is valid UTF-8), `olp`
-  whether TXT `olp` is a port (false: the light's firmware has no LAN link), `fw` = TXT `version` (only if it is valid
-  UTF-8 of at most 32 bytes).
-- A gateway: `id` and `name` from its TXT, same rules; the gateway itself is never listed.
-- Each id once (the first answer). The JSON stays within 3.5 KB (the reply within one 4096-byte message); entries cut
-  by that or by the 16-answer limit set `more: true`.
-- Errors: `no_wifi` without a Wi-Fi connection; `busy` when another phone's `gateway.lan` or `gateway.route` lookup
-  holds the mDNS lookup for more than 4 s. The gateway only reads mDNS here, it opens no connection and sends no OLP1
-  bytes.
+#### Background search
+
+The gateway keeps a table of the lights and other gateways it can see (task `gw_disc`, 1 s tick); `gateway.lan`
+answers from it at once, without an mDNS query and without waiting for one.
+
+- **mDNS**: right after the Wi-Fi connects, then every 30 s, two PTR queries together, `_outdoor-light._tcp` (lights)
+  and `_athena-gw._tcp` (gateways, see "LAN announcement"), 1.5 s each, up to 32 answers of each (duplicates
+  included). A round waits up to 4 s for a running `gateway.route` lookup, else it skips. A query that did not end
+  is kept (never deleted while it may run) and checked again in the next round; while it hangs, no new query for that
+  service starts.
+- **Bluetooth**: every 30 s, 15 s after the mDNS round, a 3 s active scan (interval and window 100 ms: scanning the
+  whole 3 s, about 10 % of the time on average; the coexistence still shares the radio with Wi-Fi), also without
+  Wi-Fi. No scan while any phone has a route open: the scan waits until the route is closed. Advertising keeps running
+  during a scan. The log shows one line per scan, `ble scan: N lights heard` (a count only), and
+  `ble scan: skipped, a route is open (runs once it closes)` once per scan that waits.
+  - A light is a connectable advertisement with the light's service UUID `e42c0001-3a56-4cf2-afc4-d02c9b039f77`
+    from a **public** address (random addresses are ignored). Its `dev` is the Bluetooth address with the last byte
+    −2 (mod 256, no carry), 12 lowercase hex digits: the light's id is its Wi-Fi station MAC, and its Bluetooth
+    address is that MAC with the last byte +2.
+  - A scan response with a name from such an address only renames a light already heard over Bluetooth (it never
+    adds one).
+- **Entries**: a light from mDNS: `dev` = TXT `id` (1–32 bytes of valid UTF-8, else the answer is skipped), `name` =
+  TXT `name`, else the instance name (at most 64 bytes, cut at a UTF-8 character boundary; the id if neither is valid
+  UTF-8), `olp` whether TXT `olp` is a port (false: the light's firmware has no LAN link), `fw` = TXT `version` (only
+  if it is valid UTF-8 of at most 32 bytes). A gateway: `id` and `name` from its TXT, same rules; the gateway itself is
+  never listed.
+- At most 16 lights (one entry per `dev`, mDNS and Bluetooth merged) and 16 gateways. Within one mDNS round the first
+  answer per id wins; a later round updates name, `fw` and `olp`. A name from mDNS beats the Bluetooth name; without
+  either the id is the name.
+- An mDNS source and a gateway count for 90 s after they were last seen, a Bluetooth source for 160 s (a scan can miss
+  a light: it survives up to 4 missed scans in a row); an entry with no source left is removed. When the Wi-Fi drops, every
+  mDNS source and every gateway is dropped at once (the lights heard over Bluetooth stay).
+- The reply: `lights` and `gateways` hold the entries seen by mDNS, `near` the lights heard over Bluetooth (with
+  their last RSSI in dBm; a light can be in both), in this order. The JSON stays within 3.5 KB (the reply within one
+  4096-byte message); `more: true` when entries were cut by that, or when an entry did not fit the table in the last
+  90 s.
+- Errors: `no_wifi` without a Wi-Fi connection; `busy` only when the gateway is out of memory. The gateway only reads
+  mDNS and Bluetooth advertisements here, it opens no connection and sends no OLP1 bytes.
+
+Anyone can advertise the light's UUID: such a device shows as a new light (or as "near the gateway"). Nothing follows
+from that: pairing is always direct, next to the light, with the matrix check, and the gateway never pairs.
 
 `gateway.route`: the gateway looks up `_outdoor-light._tcp` by mDNS for at most 3 s and stops as soon as a service with
-TXT `id` = `dev` is seen; it reads the LAN port from TXT `olp` and connects over TCP within at most 3 s. One route per
-Bluetooth connection; it lasts until either side ends.
+TXT `id` = `dev` is seen; it reads the LAN port from TXT `olp` and connects over TCP within at most 3 s. It may first
+wait up to 3 s for a background mDNS round to end. One route per Bluetooth connection; it lasts until either side ends.
 
 | Error         | When                                                                    |
 | ------------- | ----------------------------------------------------------------------- |
@@ -160,7 +196,7 @@ Bluetooth connection; it lasts until either side ends.
 | `not_found`   | no light with this id answered mDNS within 3 s                          |
 | `light_old`   | the light was found but has no TXT `olp` (firmware without a LAN link)  |
 | `unreachable` | the TCP connection to the light failed or took longer than 3 s          |
-| `busy`        | this Bluetooth connection already has a route; a scan is not possible right now; `gateway.lan`: another phone's lookup did not finish within 4 s ("The gateway is busy. Please try again in a moment.") |
+| `busy`        | this Bluetooth connection already has a route; a scan is not possible right now; `gateway.lan`: out of memory (it never waits for a lookup) ("The gateway is busy. Please try again in a moment.") |
 | `locked`      | `gateway.wifi.set` or `.forget` outside the setup window                 |
 | `too_far`     | `gateway.wifi.set` or `.forget` with an RSSI below -75 dBm (or unknown)  |
 | `bad_request` | `dev` missing or not a string, an unknown op, a box that does not open, an SSID outside 1–32 bytes or a password not 0 or 8–63 characters (or 64 hex digits) |
@@ -196,8 +232,8 @@ gateway right after plugging it in. Test vectors: `app/test/vectors/gw-wifi-v1.j
 - If the TCP connection ends, the gateway ends that Bluetooth connection (the app connects again).
 - If the Bluetooth connection ends, the gateway closes its TCP connection; the light then wipes the session.
 - The gateway never logs message contents, only sizes and errors.
-- RAM: the free heap and the stack high-water marks of its tasks are logged once after the start and once after the
-  first route closed.
+- RAM: the free heap and the stack high-water marks of its tasks (with `gw_disc`) are logged once after the start,
+  once after the first route closed and once after the 20th background search (mDNS rounds and Bluetooth scans).
 
 ## App
 
@@ -211,5 +247,6 @@ connection. See [`app/`](../../app/README.md).
 ## Tests
 
 `firmware\test_apps\host\build.bat` builds the pure part (`firmware/components/gw_core`: setup window and RSSI gate,
-UTF-8 check, base64url, scan list and its 10 s reuse, the hex id, the `gateway.lan` collector) with MSVC and runs its
-tests.
+UTF-8 check, base64url, scan list and its 10 s reuse, the hex id, the `gateway.lan` table: id and name rules, the
+`dev` from the Bluetooth address, merging mDNS and Bluetooth, name priority, first answer per round, 90 s and 160 s
+expiry, the 16 cap and `more`, the drop on Wi-Fi loss, the per-scan count) with MSVC and runs its tests.

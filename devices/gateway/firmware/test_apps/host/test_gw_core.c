@@ -183,12 +183,32 @@ TEST_CASE("utf8 cut: never inside a character", "[gw]")
     TEST_ASSERT_EQUAL_size_t(0, gw_utf8_cut(NULL, 3, 2));
 }
 
-static gw_lan_t s_lan; /* about 4 KB: not on the test stack */
+static gw_lan_t s_lan; /* about 4.5 KB: not on the test stack */
 
+#define T0 1000LL /* the time of the first search in the lan tests */
+
+/* An mDNS answer of search 1 at T0: true if taken. */
 static bool add_light(const char *id, const char *name, bool olp, const char *fw)
 {
-    return gw_lan_add_light(&s_lan, id, strlen(id), name, name != NULL ? strlen(name) : 0, olp, fw,
-                            fw != NULL ? strlen(fw) : 0);
+    return gw_lan_light_mdns(&s_lan, 1, T0, id, strlen(id), name, name != NULL ? strlen(name) : 0, olp, fw,
+                             fw != NULL ? strlen(fw) : 0) != GW_LAN_SKIPPED;
+}
+
+static bool add_peer(const char *own, const char *id, const char *name)
+{
+    return gw_lan_peer_mdns(&s_lan, 1, T0, own, id, strlen(id), name, name != NULL ? strlen(name) : 0) !=
+           GW_LAN_SKIPPED;
+}
+
+static gw_lan_res_t mdns_light(uint32_t search, int64_t now, const char *id, const char *name, bool olp, const char *fw)
+{
+    return gw_lan_light_mdns(&s_lan, search, now, id, strlen(id), name, name != NULL ? strlen(name) : 0, olp, fw,
+                             fw != NULL ? strlen(fw) : 0);
+}
+
+static bool ble_name(const uint8_t addr[6], const char *name)
+{
+    return gw_lan_ble_name(&s_lan, addr, name, strlen(name));
 }
 
 TEST_CASE("lan: lights once by id, bad ids skipped, name and fw rules", "[gw]")
@@ -210,7 +230,7 @@ TEST_CASE("lan: lights once by id, bad ids skipped, name and fw rules", "[gw]")
     TEST_ASSERT_EQUAL_STRING("", s_lan.lights[1].fw);    /* invalid fw dropped */
     TEST_ASSERT_EQUAL_STRING("a2", s_lan.lights[2].name); /* invalid name: the id */
     TEST_ASSERT_EQUAL_STRING("", s_lan.lights[2].fw);    /* too long */
-    TEST_ASSERT_FALSE(s_lan.more);
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0));
 }
 
 TEST_CASE("lan: a long name is cut at a UTF-8 boundary", "[gw]")
@@ -235,31 +255,283 @@ TEST_CASE("lan: at most 16 each, then more", "[gw]")
         snprintf(id, sizeof(id), "l%d", i);
         TEST_ASSERT_TRUE(add_light(id, "n", true, NULL));
         snprintf(id, sizeof(id), "g%d", i);
-        TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, "own", id, strlen(id), "G", 1));
+        TEST_ASSERT_TRUE(add_peer("own", id, "G"));
     }
-    TEST_ASSERT_FALSE(s_lan.more);
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0));
     TEST_ASSERT_FALSE(add_light("l0", "n", true, NULL)); /* a duplicate is no overflow */
-    TEST_ASSERT_FALSE(s_lan.more);
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0));
     TEST_ASSERT_FALSE(add_light("l16", "n", true, NULL));
-    TEST_ASSERT_TRUE(s_lan.more);
+    TEST_ASSERT_TRUE(gw_lan_more(&s_lan, T0));
     gw_lan_init(&s_lan);
     for (int i = 0; i <= GW_LAN_MAX; i++) {
         snprintf(id, sizeof(id), "g%d", i);
-        TEST_ASSERT_EQUAL(i < GW_LAN_MAX, gw_lan_add_peer(&s_lan, "own", id, strlen(id), "G", 1));
+        TEST_ASSERT_EQUAL(i < GW_LAN_MAX, add_peer("own", id, "G"));
     }
     TEST_ASSERT_EQUAL_size_t(GW_LAN_MAX, s_lan.n_peers);
-    TEST_ASSERT_TRUE(s_lan.more);
+    TEST_ASSERT_TRUE(gw_lan_more(&s_lan, T0));
 }
 
 TEST_CASE("lan: the gateway itself is never a peer, each peer once", "[gw]")
 {
     gw_lan_init(&s_lan);
-    TEST_ASSERT_FALSE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07b", 12, "Me", 2));
-    TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07c", 12, "Athena Gateway A07C", 19));
-    TEST_ASSERT_FALSE(gw_lan_add_peer(&s_lan, "001aff09a07b", "001aff09a07c", 12, "Again", 5));
-    TEST_ASSERT_TRUE(gw_lan_add_peer(&s_lan, NULL, "ff", 2, NULL, 0));
+    TEST_ASSERT_FALSE(add_peer("001aff09a07b", "001aff09a07b", "Me"));
+    TEST_ASSERT_TRUE(add_peer("001aff09a07b", "001aff09a07c", "Athena Gateway A07C"));
+    TEST_ASSERT_FALSE(add_peer("001aff09a07b", "001aff09a07c", "Again"));
+    TEST_ASSERT_TRUE(add_peer(NULL, "ff", NULL));
     TEST_ASSERT_EQUAL_size_t(2, s_lan.n_peers);
     TEST_ASSERT_EQUAL_STRING("Athena Gateway A07C", s_lan.peers[0].name);
     TEST_ASSERT_EQUAL_STRING("ff", s_lan.peers[1].name);
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0));
+    /* a later search does not list the gateway itself either */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, gw_lan_peer_mdns(&s_lan, 2, T0, "001aff09a07b", "001aff09a07b", 12, "Me", 2));
+    TEST_ASSERT_EQUAL_size_t(2, s_lan.n_peers);
+}
+
+TEST_CASE("lan: dev from the Bluetooth address is the last byte - 2, wrapping, lowercase", "[gw]")
+{
+    char out[13];
+    const uint8_t a[6] = { 0x3c, 0x84, 0x27, 0x9a, 0x1f, 0x03 };
+    gw_lan_dev_from_ble(a, out);
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f01", out);
+    const uint8_t b[6] = { 0x3c, 0x84, 0x27, 0x9a, 0x1f, 0x01 };
+    gw_lan_dev_from_ble(b, out);
+    TEST_ASSERT_EQUAL_STRING("3c84279a1fff", out); /* no carry into the byte before */
+    const uint8_t c[6] = { 0xAB, 0xCD, 0xEF, 0x00, 0x10, 0x00 };
+    gw_lan_dev_from_ble(c, out);
+    TEST_ASSERT_EQUAL_STRING("abcdef0010fe", out);
+}
+
+static const uint8_t ADDR_60[6] = { 0x3c, 0x84, 0x27, 0x9a, 0x1f, 0x62 }; /* dev 3c84279a1f60 */
+static const uint8_t ADDR_70[6] = { 0x3c, 0x84, 0x27, 0x9a, 0x1f, 0x72 }; /* dev 3c84279a1f70 */
+
+TEST_CASE("lan: Bluetooth and mDNS of the same light are one entry", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0 + 400, ADDR_60, -66)); /* the next advert */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(1, T0 + 500, "3c84279a1f60", "Balcony", true, "1.4.0"));
+    TEST_ASSERT_EQUAL_size_t(1, s_lan.n_lights);
+    const gw_lan_light_t *l = &s_lan.lights[0];
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f60", l->dev);
+    TEST_ASSERT_TRUE(l->mdns);
+    TEST_ASSERT_TRUE(l->ble);
+    TEST_ASSERT_EQUAL_INT(-66, l->rssi);
+    TEST_ASSERT_EQUAL_INT64(T0 + 400, l->ble_ms);
+    TEST_ASSERT_EQUAL_INT64(T0 + 500, l->mdns_ms);
+    TEST_ASSERT_EQUAL_STRING("Balcony", l->name);
+    TEST_ASSERT_TRUE(l->olp);
+    /* mDNS first, then Bluetooth */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "3c84279a1f70", "Porch", true, NULL));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0, ADDR_70, -80));
+    TEST_ASSERT_EQUAL_size_t(2, s_lan.n_lights);
+    TEST_ASSERT_TRUE(s_lan.lights[1].mdns && s_lan.lights[1].ble);
+    /* a Bluetooth-only light is named by its id and has no olp or fw */
+    const uint8_t other[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x02 };
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, other, -90));
+    TEST_ASSERT_EQUAL_STRING("102030405000", s_lan.lights[2].name);
+    TEST_ASSERT_FALSE(s_lan.lights[2].mdns);
+    TEST_ASSERT_FALSE(s_lan.lights[2].olp);
+    TEST_ASSERT_EQUAL_STRING("", s_lan.lights[2].fw);
+}
+
+TEST_CASE("lan: a scan response name only renames a light heard over Bluetooth", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "Balcony")); /* never adds a light */
+    TEST_ASSERT_EQUAL_size_t(0, s_lan.n_lights);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "3c84279a1f70", NULL, true, NULL));
+    TEST_ASSERT_FALSE(ble_name(ADDR_70, "Porch")); /* only on mDNS, not heard over Bluetooth */
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f70", s_lan.lights[0].name);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));
+    TEST_ASSERT_TRUE(ble_name(ADDR_60, "Balcony"));
+    TEST_ASSERT_EQUAL_STRING("Balcony", s_lan.lights[1].name);
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "Balcony"));  /* unchanged */
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "bad\xFF"));  /* invalid UTF-8 */
+    TEST_ASSERT_EQUAL_STRING("Balcony", s_lan.lights[1].name);
+}
+
+TEST_CASE("lan: the mDNS name beats the Bluetooth name", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));
+    TEST_ASSERT_TRUE(ble_name(ADDR_60, "Balc"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(1, T0, "3c84279a1f60", "Balcony light", true, NULL));
+    TEST_ASSERT_EQUAL_STRING("Balcony light", s_lan.lights[0].name);
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "Balc"));
+    TEST_ASSERT_EQUAL_STRING("Balcony light", s_lan.lights[0].name);
+    /* an mDNS answer without a name keeps the Bluetooth name */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_70, -70));
+    TEST_ASSERT_TRUE(ble_name(ADDR_70, "Porch"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(1, T0, "3c84279a1f70", NULL, true, NULL));
+    TEST_ASSERT_EQUAL_STRING("Porch", s_lan.lights[1].name);
+    /* once the mDNS source is gone, a Bluetooth name may replace the mDNS name */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0 + 60000, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + GW_LAN_EXPIRE_MS + 1)); /* both still heard */
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f60", s_lan.lights[0].dev);
+    TEST_ASSERT_FALSE(s_lan.lights[0].mdns);
+    TEST_ASSERT_TRUE(ble_name(ADDR_60, "Balc"));
+    TEST_ASSERT_EQUAL_STRING("Balc", s_lan.lights[0].name);
+}
+
+TEST_CASE("lan: the first answer wins within a search, a later search updates name, fw and olp", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "a1", "Old", false, "1.0"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, mdns_light(1, T0 + 10, "a1", "New", true, "1.1"));
+    TEST_ASSERT_EQUAL_STRING("Old", s_lan.lights[0].name);
+    TEST_ASSERT_EQUAL_INT64(T0, s_lan.lights[0].mdns_ms);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(2, T0 + 30000, "a1", "New", true, "1.1"));
+    TEST_ASSERT_EQUAL_STRING("New", s_lan.lights[0].name);
+    TEST_ASSERT_EQUAL_STRING("1.1", s_lan.lights[0].fw);
+    TEST_ASSERT_TRUE(s_lan.lights[0].olp);
+    TEST_ASSERT_EQUAL_INT64(T0 + 30000, s_lan.lights[0].mdns_ms);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(3, T0 + 60000, "a1", NULL, true, NULL));
+    TEST_ASSERT_EQUAL_STRING("a1", s_lan.lights[0].name); /* the name is gone: the id */
+    TEST_ASSERT_EQUAL_STRING("", s_lan.lights[0].fw);
+    TEST_ASSERT_EQUAL_size_t(1, s_lan.n_lights);
+    /* gateways alike */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_peer_mdns(&s_lan, 1, T0, "own", "g1", 2, "Old", 3));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, gw_lan_peer_mdns(&s_lan, 1, T0, "own", "g1", 2, "New", 3));
+    TEST_ASSERT_EQUAL_STRING("Old", s_lan.peers[0].name);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_peer_mdns(&s_lan, 2, T0 + 30000, "own", "g1", 2, "New", 3));
+    TEST_ASSERT_EQUAL_STRING("New", s_lan.peers[0].name);
+    TEST_ASSERT_EQUAL_INT64(T0 + 30000, s_lan.peers[0].seen_ms);
+}
+
+TEST_CASE("lan: mDNS sources and gateways expire after 90 s, Bluetooth sources after 160 s", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "3c84279a1f60", "Balcony", true, "1.4.0"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0 + 10000, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_peer_mdns(&s_lan, 1, T0, "own", "g1", 2, "G", 1));
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + 90000));
+    TEST_ASSERT_TRUE(s_lan.lights[0].mdns);
+    TEST_ASSERT_EQUAL_size_t(1, s_lan.n_peers);
+    TEST_ASSERT_EQUAL_size_t(1, gw_lan_expire(&s_lan, T0 + 90001)); /* the gateway */
+    TEST_ASSERT_EQUAL_size_t(0, s_lan.n_peers);
+    TEST_ASSERT_EQUAL_size_t(1, s_lan.n_lights); /* still heard over Bluetooth */
+    TEST_ASSERT_FALSE(s_lan.lights[0].mdns);
+    TEST_ASSERT_FALSE(s_lan.lights[0].olp);
+    TEST_ASSERT_EQUAL_STRING("", s_lan.lights[0].fw);
+    TEST_ASSERT_TRUE(s_lan.lights[0].ble);
+    TEST_ASSERT_EQUAL_INT64(160000, GW_LAN_NEAR_EXPIRE_MS);
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + 10000 + 90001)); /* Bluetooth keeps longer */
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + 10000 + 160000));
+    TEST_ASSERT_TRUE(s_lan.lights[0].ble);
+    TEST_ASSERT_EQUAL_size_t(1, gw_lan_expire(&s_lan, T0 + 10000 + 160001));
+    TEST_ASSERT_EQUAL_size_t(0, s_lan.n_lights);
+    /* the order of the rest stays */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(2, T0, "a", NULL, true, NULL));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(2, T0 + 5000, "b", NULL, true, NULL));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(2, T0 + 5000, "c", NULL, true, NULL));
+    TEST_ASSERT_EQUAL_size_t(1, gw_lan_expire(&s_lan, T0 + 90001));
+    TEST_ASSERT_EQUAL_size_t(2, s_lan.n_lights);
+    TEST_ASSERT_EQUAL_STRING("b", s_lan.lights[0].dev);
+    TEST_ASSERT_EQUAL_STRING("c", s_lan.lights[1].dev);
+}
+
+TEST_CASE("lan: a lost Wi-Fi drops every mDNS source and gateway, Bluetooth-only lights stay", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "a1", "Wi-Fi only", true, "1.0"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0, "3c84279a1f70", "Both", true, "1.0"));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0, ADDR_70, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_peer_mdns(&s_lan, 1, T0, "own", "g1", 2, "G", 1));
+    TEST_ASSERT_EQUAL_size_t(2, gw_lan_drop_mdns(&s_lan)); /* a1 and g1 */
+    TEST_ASSERT_EQUAL_size_t(0, s_lan.n_peers);
+    TEST_ASSERT_EQUAL_size_t(2, s_lan.n_lights);
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f60", s_lan.lights[0].dev);
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f70", s_lan.lights[1].dev);
+    TEST_ASSERT_FALSE(s_lan.lights[1].mdns);
+    TEST_ASSERT_FALSE(s_lan.lights[1].olp);
+    TEST_ASSERT_TRUE(s_lan.lights[1].ble);
+    /* the next search after the Wi-Fi came back adds it again, even with the same search number */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(1, T0 + 1000, "3c84279a1f70", "Both", true, "1.0"));
+    TEST_ASSERT_TRUE(s_lan.lights[1].mdns);
+}
+
+TEST_CASE("lan: a refused add sets more for 90 s", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    uint8_t addr[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x00 };
+    for (int i = 0; i < GW_LAN_MAX; i++) {
+        addr[4] = (uint8_t)i;
+        TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, addr, -70));
+    }
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0));
+    addr[4] = 0x99;
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, gw_lan_light_ble(&s_lan, T0 + 5000, addr, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, mdns_light(1, T0 + 5000, "x", NULL, true, NULL)); /* lights share the cap */
+    TEST_ASSERT_TRUE(gw_lan_more(&s_lan, T0 + 5000));
+    TEST_ASSERT_TRUE(gw_lan_more(&s_lan, T0 + 5000 + 90000));
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0 + 5000 + 90001));
+    addr[4] = 0;
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0 + 6000, addr, -70)); /* known: no overflow */
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + 90000));
+    TEST_ASSERT_TRUE(gw_lan_more(&s_lan, T0 + 90000));
+    TEST_ASSERT_TRUE(s_lan.more);
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + 160000)); /* Bluetooth: 160 s */
+    TEST_ASSERT_FALSE(gw_lan_more(&s_lan, T0 + 160000));             /* more: 90 s */
+    TEST_ASSERT_EQUAL_size_t(GW_LAN_MAX - 1, gw_lan_expire(&s_lan, T0 + 6000 + 160000)); /* all but the refreshed one */
     TEST_ASSERT_FALSE(s_lan.more);
+}
+
+TEST_CASE("lan: NULL and bad scan response names are refused without a change", "[gw]")
+{
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, gw_lan_light_ble(NULL, T0, ADDR_60, -70));
+    TEST_ASSERT_FALSE(gw_lan_ble_name(NULL, ADDR_60, "x", 1));
+    TEST_ASSERT_FALSE(gw_lan_more(NULL, T0));
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(NULL, T0));
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_drop_mdns(NULL));
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, gw_lan_light_ble(&s_lan, T0, NULL, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -128));
+    TEST_ASSERT_EQUAL_INT(-128, s_lan.lights[0].rssi);
+    TEST_ASSERT_FALSE(gw_lan_ble_name(&s_lan, NULL, "x", 1));
+    TEST_ASSERT_FALSE(gw_lan_ble_name(&s_lan, ADDR_60, NULL, 0));
+    TEST_ASSERT_FALSE(gw_lan_ble_name(&s_lan, ADDR_60, "", 0));
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "tab\there")); /* a control character */
+    TEST_ASSERT_EQUAL_STRING("3c84279a1f60", s_lan.lights[0].name);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_NAME_ID, s_lan.lights[0].name_src);
+    /* a long scan response name is cut at a UTF-8 boundary (65 bytes: 63 x 'a' then a 2-byte character) */
+    char longname[66];
+    memset(longname, 'a', 63);
+    longname[63] = (char)0xC3;
+    longname[64] = (char)0xA4;
+    longname[65] = '\0';
+    TEST_ASSERT_TRUE(gw_lan_ble_name(&s_lan, ADDR_60, longname, 65));
+    TEST_ASSERT_EQUAL_size_t(63, strlen(s_lan.lights[0].name));
+    /* a Bluetooth name after the Bluetooth source expired: refused */
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_expire(&s_lan, T0 + GW_LAN_NEAR_EXPIRE_MS));
+    TEST_ASSERT_EQUAL_size_t(1, gw_lan_expire(&s_lan, T0 + GW_LAN_NEAR_EXPIRE_MS + 1));
+    TEST_ASSERT_FALSE(ble_name(ADDR_60, "Late"));
+    TEST_ASSERT_EQUAL_size_t(0, s_lan.n_lights);
+}
+
+TEST_CASE("lan: a light first heard over Bluetooth takes the first mDNS answer of a search", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, mdns_light(1, T0, "3c84279a1f60", "First", true, NULL));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_SKIPPED, mdns_light(1, T0, "3c84279a1f60", "Second", false, NULL));
+    TEST_ASSERT_EQUAL_STRING("First", s_lan.lights[0].name);
+    TEST_ASSERT_TRUE(s_lan.lights[0].olp);
+    /* an mDNS-only light is never renamed by a scan response of another address */
+    TEST_ASSERT_FALSE(ble_name(ADDR_70, "Other"));
+    TEST_ASSERT_EQUAL_size_t(1, s_lan.n_lights);
+}
+
+TEST_CASE("lan: heard since counts the lights of one scan", "[gw]")
+{
+    gw_lan_init(&s_lan);
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_heard_since(&s_lan, T0));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0, ADDR_60, -70));     /* an earlier scan */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, mdns_light(1, T0 + 30000, "a1", NULL, true, NULL)); /* mDNS only */
+    TEST_ASSERT_EQUAL_INT(GW_LAN_ADDED, gw_lan_light_ble(&s_lan, T0 + 30000, ADDR_70, -70));
+    TEST_ASSERT_EQUAL_size_t(1, gw_lan_heard_since(&s_lan, T0 + 30000));
+    TEST_ASSERT_EQUAL_INT(GW_LAN_UPDATED, gw_lan_light_ble(&s_lan, T0 + 31000, ADDR_60, -70));
+    TEST_ASSERT_EQUAL_size_t(2, gw_lan_heard_since(&s_lan, T0 + 30000));
+    TEST_ASSERT_EQUAL_size_t(2, gw_lan_heard_since(&s_lan, T0));     /* a1 is not heard over Bluetooth */
+    TEST_ASSERT_EQUAL_size_t(0, gw_lan_heard_since(NULL, T0));
 }
