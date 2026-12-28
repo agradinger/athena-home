@@ -499,7 +499,7 @@ static int light_chr(uint16_t conn, const struct ble_gatt_error *error, const st
         light_setup_done(BLE_HS_ENOENT);
         return 0;
     }
-    const int rc = ble_gattc_disc_all_dscs(conn, (uint16_t)(s_light.tx_val + 1), s_light.tx_end, light_dsc, NULL);
+    const int rc = ble_gattc_disc_all_dscs(conn, s_light.tx_val, s_light.tx_end, light_dsc, NULL); /* NimBLE wants the value handle and starts at +1 itself */
     if (rc != 0) {
         light_setup_done(rc);
     }
