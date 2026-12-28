@@ -173,6 +173,20 @@ test("store: a fresh install gets both stores; put, list and delete gateways by 
   assert.deepEqual(await store.listGateways(), []);
 });
 
+test("store: putLight needs phone_id and key, except on a trusted light without both (Lights rows)", async () => {
+  globalThis.indexedDB = new FakeIndexedDB();
+  const store = await import("../lib/store.js?keyless");
+  await store.putLight(LIGHT);
+  const { phone_id, key, ...bare } = LIGHT;
+  await store.putLight({ ...bare, role: "user", trusted: true });
+  assert.deepEqual(await store.listLights(), [{ ...bare, role: "user", trusted: true }]);
+  assert.throws(() => store.putLight(bare), TypeError, "not trusted: the paired key is needed");
+  assert.throws(() => store.putLight({ ...bare, trusted: true, phone_id }), TypeError, "half a pairing");
+  assert.throws(() => store.putLight({ ...bare, trusted: true, key }), TypeError);
+  assert.throws(() => store.putLight({ ...LIGHT, key: { extractable: true } }), TypeError);
+  assert.throws(() => store.putLight({ ...bare, trusted: true, role: "" }), TypeError);
+});
+
 test("store: adoptGateway replaces the same id and legacy rows of the same name or ble_id, keeps others", async () => {
   const idb = new FakeIndexedDB();
   idb.seed("outdoor-light-app", 3, {
@@ -279,6 +293,11 @@ test("store: account (one row, non-extractable key) and pending_drop", async () 
   assert.throws(() => store.putAccount({ ...acc, key: { extractable: true } }), TypeError);
   assert.throws(() => store.putAccount({ ...acc, user: { id: "x", name: "y", role: "boss" } }), TypeError);
   assert.throws(() => store.putAccount({ ...acc, token: "" }), TypeError);
+  assert.throws(() => store.putAccount({ ...acc, token: undefined }), TypeError);
+  await store.putAccount({ ...acc, token: null, user: { id: "c3c3c3c3c3c3c3c3", name: "", role: "admin" } }); // pending: switched at a light
+  assert.equal((await store.getAccount()).token, null);
+  assert.deepEqual((await store.getAccount()).user, { id: "c3c3c3c3c3c3c3c3", name: "", role: "admin" });
+  assert.ok(!("password" in (await store.getAccount())), "a pending account's password is never stored");
   await store.deleteAccount();
   assert.equal(await store.getAccount(), undefined);
 

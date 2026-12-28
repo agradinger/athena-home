@@ -1085,16 +1085,14 @@ static cJSON *op_login(int slot, uint32_t gen, const cJSON *args, gw_um_err_t *e
 
 /* ---------------------------------------------------------------- tokens */
 
-/* Parse a token string and check format, kid and signature (bad_token) and expiry (expired). Caller holds s_lock. */
+/* Parse a token string and check format, kid and signature (bad_token). Its age is the need's check
+ * (gw_um_token_check): renew takes an expired token, every other use answers "expired". Caller holds s_lock. */
 static const char *token_read_locked(const char *b64, um_token_t *t, uint8_t raw[UM_TOKEN_LEN])
 {
     if (b64 == NULL || gw_b64url_decode(b64, strlen(b64), raw, UM_TOKEN_LEN) != UM_TOKEN_LEN ||
         !um_token_parse(raw, UM_TOKEN_LEN, t) || memcmp(t->kid, s_um.kid, UM_KID_LEN) != 0 ||
         verify_locked(UM_L_TOKEN, raw, UM_TOKEN_BODY_LEN, t->sig) != ESP_OK) {
         return "bad_token";
-    }
-    if (now_s() >= t->exp) {
-        return "expired";
     }
     return NULL;
 }

@@ -144,6 +144,208 @@ const char *um_tok_error(um_tok_check_t c)
     }
 }
 
+/* ---------------------------------------------------------------- grants */
+
+static void put_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t get_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+void um_grants_init(um_grants_t *t)
+{
+    if (t != NULL) {
+        memset(t, 0, sizeof(*t));
+    }
+}
+
+bool um_grants_decode(um_grants_t *t, const uint8_t *in, size_t len)
+{
+    if (t == NULL) {
+        return false;
+    }
+    um_grants_init(t);
+    if (in == NULL || len < 2 || in[0] != 1 || in[1] > UM_GRANTS_MAX || len != 2u + (size_t)in[1] * UM_GRANT_LEN) {
+        return false;
+    }
+    const uint8_t *p = in + 2;
+    for (uint8_t i = 0; i < in[1]; i++, p += UM_GRANT_LEN) {
+        um_grant_t *g = &t->g[i];
+        memcpy(g->pkh, p, UM_GRANT_PKH_LEN);
+        memcpy(g->user, p + UM_GRANT_PKH_LEN, UM_ID_LEN);
+        g->gen = get_u32(p + UM_GRANT_PKH_LEN + UM_ID_LEN);
+        g->used = get_u32(p + UM_GRANT_PKH_LEN + UM_ID_LEN + 4);
+    }
+    t->n = in[1];
+    return true;
+}
+
+size_t um_grants_encode(const um_grants_t *t, uint8_t *out, size_t size)
+{
+    if (t == NULL || out == NULL || t->n > UM_GRANTS_MAX) {
+        return 0;
+    }
+    const size_t len = 2u + (size_t)t->n * UM_GRANT_LEN;
+    if (size < len) {
+        return 0;
+    }
+    out[0] = 1;
+    out[1] = t->n;
+    uint8_t *p = out + 2;
+    for (uint8_t i = 0; i < t->n; i++, p += UM_GRANT_LEN) {
+        const um_grant_t *g = &t->g[i];
+        memcpy(p, g->pkh, UM_GRANT_PKH_LEN);
+        memcpy(p + UM_GRANT_PKH_LEN, g->user, UM_ID_LEN);
+        put_u32(p + UM_GRANT_PKH_LEN + UM_ID_LEN, g->gen);
+        put_u32(p + UM_GRANT_PKH_LEN + UM_ID_LEN + 4, g->used);
+    }
+    return len;
+}
+
+int um_grant_find(const um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN])
+{
+    if (t == NULL || pkh == NULL) {
+        return -1;
+    }
+    for (uint8_t i = 0; i < t->n && i < UM_GRANTS_MAX; i++) {
+        if (memcmp(t->g[i].pkh, pkh, UM_GRANT_PKH_LEN) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool um_grant_note(um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN], uint32_t gen,
+                   uint32_t now)
+{
+    if (t == NULL || pkh == NULL || user == NULL || t->n > UM_GRANTS_MAX) {
+        return false;
+    }
+    const int i = um_grant_find(t, pkh);
+    if (i >= 0) {
+        um_grant_t *g = &t->g[i];
+        if (memcmp(g->user, user, UM_ID_LEN) != 0 || g->gen != gen) {
+            memcpy(g->user, user, UM_ID_LEN);
+            g->gen = gen;
+            g->used = now;
+            return true;
+        }
+        if (now >= g->used && now - g->used >= UM_GRANT_USED_STEP_S) {
+            g->used = now;
+            return true;
+        }
+        return false;
+    }
+    size_t slot = t->n;
+    if (t->n == UM_GRANTS_MAX) {
+        slot = 0; /* full: the one used longest ago goes */
+        for (size_t k = 1; k < UM_GRANTS_MAX; k++) {
+            if (t->g[k].used < t->g[slot].used) {
+                slot = k;
+            }
+        }
+    } else {
+        t->n++;
+    }
+    um_grant_t *g = &t->g[slot];
+    memcpy(g->pkh, pkh, UM_GRANT_PKH_LEN);
+    memcpy(g->user, user, UM_ID_LEN);
+    g->gen = gen;
+    g->used = now;
+    return true;
+}
+
+size_t um_grants_prune(um_grants_t *t, const um_dir_plain_t *dir)
+{
+    if (t == NULL || dir == NULL || t->n > UM_GRANTS_MAX) {
+        return 0;
+    }
+    size_t kept = 0;
+    size_t dropped = 0;
+    for (size_t i = 0; i < t->n; i++) {
+        const int u = um_dir_find_user(dir, t->g[i].user);
+        if (u >= 0 && dir->users[u].gen == t->g[i].gen) {
+            if (kept != i) {
+                t->g[kept] = t->g[i];
+            }
+            kept++;
+        } else {
+            dropped++;
+        }
+    }
+    for (size_t i = kept; i < t->n; i++) {
+        memset(&t->g[i], 0, sizeof(t->g[i]));
+    }
+    t->n = (uint8_t)kept;
+    return dropped;
+}
+
+int um_grant_match(const um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN],
+                   const um_dir_plain_t *dir, uint32_t *gen)
+{
+    if (gen != NULL) {
+        *gen = 0;
+    }
+    if (dir == NULL || user == NULL) {
+        return -1;
+    }
+    const int i = um_grant_find(t, pkh);
+    if (i < 0 || memcmp(t->g[i].user, user, UM_ID_LEN) != 0) {
+        return -1;
+    }
+    const int u = um_dir_find_user(dir, user);
+    if (u < 0 || dir->users[u].gen != t->g[i].gen) {
+        return -1;
+    }
+    if (gen != NULL) {
+        *gen = t->g[i].gen;
+    }
+    return i;
+}
+
+um_tok_check_t um_token_admit(const um_token_t *t, const uint8_t own_kid[UM_KID_LEN], const um_dir_plain_t *dir,
+                              uint32_t estimate, const um_grants_t *grants, const uint8_t pkh[UM_GRANT_PKH_LEN],
+                              bool *by_grant, uint32_t *gen, cmd_role_t *role)
+{
+    if (by_grant != NULL) {
+        *by_grant = false;
+    }
+    if (gen != NULL) {
+        *gen = 0;
+    }
+    cmd_role_t r = CMD_ROLE_NONE;
+    um_tok_check_t c = um_token_check(t, own_kid, dir, estimate, &r);
+    uint32_t g = 0;
+    if (c == UM_TOK_OK) {
+        g = dir->users[um_dir_find_user(dir, t->user)].gen;
+    } else if ((c == UM_TOK_EXPIRED || c == UM_TOK_OLD_GEN) && grants != NULL && pkh != NULL &&
+               um_grant_match(grants, pkh, t->user, dir, &g) >= 0) {
+        r = um_role_cmd(dir->users[um_dir_find_user(dir, t->user)].role);
+        c = r != CMD_ROLE_NONE ? UM_TOK_OK : UM_TOK_NO_USER;
+        if (c == UM_TOK_OK && by_grant != NULL) {
+            *by_grant = true;
+        }
+    }
+    if (c != UM_TOK_OK) {
+        r = CMD_ROLE_NONE;
+        g = 0;
+    }
+    if (gen != NULL) {
+        *gen = g;
+    }
+    if (role != NULL) {
+        *role = r;
+    }
+    return c;
+}
+
 /* ---------------------------------------------------------------- password lookup */
 
 um_pw_t um_pw_check(pw_lock_t *lock, int64_t now_ms, const um_dir_plain_t *dir,

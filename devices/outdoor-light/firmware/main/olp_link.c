@@ -25,6 +25,7 @@
 #include "lamp_olp1.h"
 #include "lamp_pair_kdf.h"
 #include "lamp_phone.h"
+#include "lamp_um.h"
 #include "lan.h"
 #include "light.h"
 #include "ops.h"
@@ -243,20 +244,21 @@ void olp_link_submit(olp_link_t link, uint16_t conn, uint32_t gen, const uint8_t
 
 /* ---------------------------------------------------------------- olp_worker: sessions */
 
-/* A paired phone's session (session.start) or a signed-in phone's token session (session.token) on one peer.
- * olp_worker only. Keys are wiped when it ends. */
+/* A paired phone's session (session.start), or a signed-in phone's session of the user management (session.token,
+ * also by a grant, or session.login) on one peer. olp_worker only. Keys are wiped when it ends. */
 typedef struct {
     bool used;
     olp_link_t link;
     uint16_t conn;
     uint32_t gen;
-    uint8_t phone_id[PHONE_ID_LEN]; /* the paired phone; for a token session the token's user (owner of an update) */
+    uint8_t phone_id[PHONE_ID_LEN]; /* the paired phone; for a user management session the user (owner of an update) */
     cmd_role_t role;
-    bool token;      /* a token session: no paired phone, the token is re-checked on every sealed request */
-    um_token_t tok;  /* its token (no secret: the session keys need the phone's private key) */
-    bool elev;       /* trusted light: auth.elevate with an admin's password of the directory, this session only */
-    uint8_t elev_user[UM_ID_LEN];
-    uint32_t elev_gen;
+    bool token;      /* a user management session: no paired phone */
+    bool by_user;    /* it counts by the user and user_gen (a grant or session.login), else by the token */
+    uint32_t user_gen;
+    bool grant_due;  /* a token or login session: the grant is noted once its first sealed request passed */
+    uint8_t pkh[UM_GRANT_PKH_LEN]; /* SHA-256(pk_phone)[0..16] of that grant */
+    um_token_t tok;  /* the token of a token session (no secret: the session keys need the phone's private key) */
     uint8_t k_p2d[OLP1_KEY_LEN];
     uint8_t k_d2p[OLP1_KEY_LEN];
     cmd_counter_t rx; /* counters of the phone, checked after the tag */
@@ -302,40 +304,40 @@ static void session_end(session_t *s, const char *why)
     ESP_LOGI(TAG, "%s %u: session ended (%s)", link_name(link), conn, why);
 }
 
-/* Does the session still count (state and settings events)? A paired phone must still be paired; a token session's
- * token must still pass (trust, expiry, user and gen in the current directory). */
-static bool session_valid(const session_t *s)
+/* The role of a user management session now, from the current directory: a token session's token must still pass
+ * (trust, expiry, user and gen); a grant or login session's user must still be there with its gen. */
+static cmd_role_t um_session_role(const session_t *s)
 {
-    return s->token ? trust_token_role(&s->tok) != CMD_ROLE_NONE : phones_exists(s->phone_id);
+    if (!s->by_user) {
+        return trust_token_role(&s->tok);
+    }
+    uint8_t r = 0;
+    return trust_user_current(s->phone_id, s->user_gen, &r) ? um_role_cmd(r) : CMD_ROLE_NONE;
 }
 
-/* The role of a session now: the token's user from the directory, or the paired phone's stored role; a password
- * elevation (trusted light) counts while its user is a current admin of the directory. CMD_ROLE_NONE: it no longer
- * counts. */
+/* Does the session still count (state and settings events)? A paired phone must still be paired; a user management
+ * session must still pass (um_session_role). */
+static bool session_valid(const session_t *s)
+{
+    return s->token ? um_session_role(s) != CMD_ROLE_NONE : phones_exists(s->phone_id);
+}
+
+/* The role of a session now: the user's from the directory, or the paired phone's stored role. CMD_ROLE_NONE: it no
+ * longer counts. */
 static cmd_role_t session_role(session_t *s)
 {
-    cmd_role_t role = CMD_ROLE_NONE;
     if (s->token) {
-        role = trust_token_role(&s->tok);
-    } else {
-        phone_rec_t rec;
-        if (phones_get(s->phone_id, &rec)) {
-            role = role_of(rec.role);
-            crypto_wipe(&rec, sizeof(rec));
-        }
+        return um_session_role(s);
     }
-    if (role != CMD_ROLE_NONE && s->elev) {
-        uint8_t r = 0;
-        if (trust_user_current(s->elev_user, s->elev_gen, &r) && um_role_is_admin(r)) {
-            role = CMD_ROLE_ADMIN;
-        } else {
-            s->elev = false; /* a newer directory changed or removed that admin */
-            crypto_wipe(s->elev_user, sizeof(s->elev_user));
-            s->elev_gen = 0;
-        }
+    cmd_role_t role = CMD_ROLE_NONE;
+    phone_rec_t rec;
+    if (phones_get(s->phone_id, &rec)) {
+        role = role_of(rec.role);
+        crypto_wipe(&rec, sizeof(rec));
     }
     return role;
 }
+
 
 /* End sessions and the pairing run of peers that are gone. */
 static void reconcile(void)
@@ -537,6 +539,16 @@ static bool arg_phone_id(const cJSON *args, const char *key, uint8_t id[PHONE_ID
 
 /* ---------------------------------------------------------------- olp_worker: operations */
 
+/* A trusted light has no paired phones: session.start, pair.*, pair.open, auth.elevate and auth.drop are refused. */
+static bool sign_in_required(req_t *r)
+{
+    if (trust_state() != TRUST_TRUSTED) {
+        return false;
+    }
+    reply_err(r, "sign_in_required", TRUST_SIGN_IN_TEXT);
+    return true;
+}
+
 static void op_hello(req_t *r, cJSON *args)
 {
     (void)args;
@@ -616,6 +628,9 @@ static void op_session_start(req_t *r, cJSON *args)
         reply_err(r, "bad_request", "phone_id (16 hex digits) and n_p (16 bytes) expected");
         return;
     }
+    if (sign_in_required(r)) {
+        return;
+    }
     phone_rec_t rec;
     if (!phones_get(id, &rec)) {
         ESP_LOGW(TAG, "%s %u: session.start of an unknown phone", link_name(r->link), r->conn);
@@ -661,9 +676,15 @@ static void op_session_token(req_t *r, cJSON *args)
     memset(&fresh, 0, sizeof(fresh));
     uint8_t pk_de[UM_PK_LEN];
     uint8_t n_d[UM_NONCE_LEN];
-    const char *e = trust_token_start(t->valuestring, pk_e, n_p, pk_de, n_d, fresh.k_p2d, fresh.k_d2p, &fresh.tok);
+    bool by_grant = false;
+    const char *e = trust_token_start(t->valuestring, pk_e, n_p, pk_de, n_d, fresh.k_p2d, fresh.k_d2p, &fresh.tok,
+                                      &by_grant, &fresh.user_gen, fresh.pkh);
     if (e == NULL) {
-        fresh.role = trust_token_role(&fresh.tok);
+        fresh.token = true;
+        fresh.grant_due = true;
+        fresh.by_user = by_grant; /* an expired token (or gen behind) opened this light by its grant */
+        memcpy(fresh.phone_id, fresh.tok.user, UM_ID_LEN);
+        fresh.role = um_session_role(&fresh);
         if (fresh.role == CMD_ROLE_NONE) {
             e = "auth_required";
         }
@@ -679,9 +700,82 @@ static void op_session_token(req_t *r, cJSON *args)
     add_b64(data, "n_d", n_d, sizeof(n_d));
     reply_ok(r, data); /* answered in the request's way, before the new keys apply */
 
-    fresh.token = true;
-    memcpy(fresh.phone_id, fresh.tok.user, UM_ID_LEN);
-    session_install(r, &fresh, fresh.role == CMD_ROLE_ADMIN ? "token, admin" : "token, user");
+    const bool grant = fresh.by_user;
+    session_install(r, &fresh, fresh.role == CMD_ROLE_ADMIN ? (grant ? "grant, admin" : "token, admin")
+                                                             : (grant ? "grant, user" : "token, user"));
+}
+
+/* {pk_e, n_p, box} -> {pk_de, n_d}: a signed-in phone's password checked by the light (trust.h), when its token does
+ * not open the light and no gateway is in reach. The first sealed request proves pk_e, the first sealed reply S_d. */
+static void op_session_login(req_t *r, cJSON *args)
+{
+    const cJSON *box = cJSON_GetObjectItemCaseSensitive(args, "box");
+    uint8_t pk_e[UM_PK_LEN];
+    uint8_t n_p[UM_NONCE_LEN];
+    if (!cJSON_IsString(box) || !arg_bytes(args, "pk_e", pk_e, sizeof(pk_e)) || !arg_bytes(args, "n_p", n_p, sizeof(n_p))) {
+        reply_err(r, "bad_request", "pk_e (65 bytes), n_p (16 bytes) and box expected");
+        return;
+    }
+    session_t fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    uint8_t pk_de[UM_PK_LEN];
+    uint8_t n_d[UM_NONCE_LEN];
+    uint8_t role_byte = 0;
+    uint32_t retry_s = 0;
+    const char *e = trust_login_start(pk_e, n_p, box->valuestring, pk_de, n_d, fresh.k_p2d, fresh.k_d2p, fresh.phone_id,
+                                      &fresh.user_gen, &role_byte, &retry_s, fresh.pkh);
+    if (e == NULL) {
+        fresh.token = true;
+        fresh.grant_due = true;
+        fresh.by_user = true;
+        fresh.role = um_session_role(&fresh);
+        if (fresh.role == CMD_ROLE_NONE) {
+            e = "auth_required";
+        }
+    }
+    if (e != NULL) {
+        crypto_wipe(&fresh, sizeof(fresh));
+        ESP_LOGI(TAG, "%s %u: session.login refused: %s", link_name(r->link), r->conn, e);
+        if (strcmp(e, "locked") == 0) {
+            char msg[80];
+            snprintf(msg, sizeof(msg), "Too many failed attempts. Please try again in %" PRIu32 " s", retry_s);
+            reply_error(r, r->link, r->conn, r->gen, "locked", msg, retry_s);
+        } else {
+            reply_err(r, e, trust_err_message(e));
+        }
+        return;
+    }
+    /* who it is comes sealed (session.who): a plain answer could be rewritten on the way */
+    cJSON *data = cJSON_CreateObject();
+    add_b64(data, "pk_de", pk_de, sizeof(pk_de));
+    add_b64(data, "n_d", n_d, sizeof(n_d));
+    reply_ok(r, data); /* answered in the request's way, before the new keys apply */
+    session_install(r, &fresh, fresh.role == CMD_ROLE_ADMIN ? "login, admin" : "login, user");
+}
+
+/* {} -> {user, name, role}: who a token or login session is, sealed (the light proved S_d with it, the phone pk_phone
+ * with the request). The app switches its account only on this answer, never on the plain session.login reply. */
+static void op_session_who(req_t *r, cJSON *args)
+{
+    (void)args;
+    const session_t *s = r->sess; /* sealed op: set by the op table check */
+    if (s == NULL || !s->token) {
+        reply_err(r, "not_um", "Only a signed-in session has a user");
+        return;
+    }
+    char name[UM_NAME_MAX + 1];
+    uint8_t role = 0;
+    if (!trust_user_info(s->phone_id, name, &role)) {
+        reply_err(r, "auth_required", trust_err_message("auth_required"));
+        return;
+    }
+    char user_hex[2 * UM_ID_LEN + 1];
+    olp1_hex(s->phone_id, UM_ID_LEN, user_hex);
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "user", user_hex);
+    cJSON_AddStringToObject(data, "name", name);
+    cJSON_AddStringToObject(data, "role", s->role == CMD_ROLE_ADMIN ? "admin" : "user");
+    reply_ok(r, data);
 }
 
 /* The pair.* handlers below run for Bluetooth only (handle_request answers "ble_only" otherwise): r->conn is a
@@ -693,6 +787,9 @@ static void op_pair_start(req_t *r, cJSON *args)
     if (!arg_bytes(args, "pk_p", pk_p, sizeof(pk_p))) {
         reply_err(r, "bad_request", "pk_p (65 bytes) expected");
         return;
+    }
+    if (sign_in_required(r)) {
+        return; /* also through a gateway's relay */
     }
     const bool near = ble_phone_near(r->conn, "pair.start");
     uint8_t pk_d[OLP1_PK_LEN];
@@ -709,8 +806,21 @@ static void op_pair_start(req_t *r, cJSON *args)
     reply_ok(r, data);
 }
 
+/* A pairing run started before um.join must not add a phone afterwards: a trusted light ends it (sign_in_required). */
+static bool pair_trusted_now(req_t *r)
+{
+    if (trust_state() != TRUST_TRUSTED) {
+        return false;
+    }
+    pair_run_cancel(r->conn, r->gen, "trusted");
+    return sign_in_required(r);
+}
+
 static void op_pair_nonce(req_t *r, cJSON *args)
 {
+    if (pair_trusted_now(r)) {
+        return;
+    }
     uint8_t n_p[OLP1_NONCE_LEN];
     if (!arg_bytes(args, "n_p", n_p, sizeof(n_p))) {
         pair_run_cancel(r->conn, r->gen, "bad request");
@@ -730,6 +840,9 @@ static void op_pair_nonce(req_t *r, cJSON *args)
 
 static void op_pair_confirm(req_t *r, cJSON *args)
 {
+    if (pair_trusted_now(r)) {
+        return;
+    }
     uint8_t mac_p[OLP1_HASH_LEN];
     if (!arg_bytes(args, "mac_p", mac_p, sizeof(mac_p))) {
         pair_run_cancel(r->conn, r->gen, "bad request");
@@ -767,6 +880,9 @@ static void op_pair_cancel(req_t *r, cJSON *args)
 static void op_pair_open(req_t *r, cJSON *args)
 {
     (void)args;
+    if (sign_in_required(r)) {
+        return;
+    }
     pair_open_window();
     ops_notify(OPS_EV_PHONES);
     bool open = false;
@@ -790,13 +906,17 @@ static cJSON *role_data(const char *role)
     return data;
 }
 
-/* {password}: the admin password makes this phone an admin phone (saved). Counts toward the login lockout. */
+/* {password}: the admin password makes this phone an admin phone (saved); untrusted lights only. Counts toward the
+ * login lockout. */
 static void op_auth_elevate(req_t *r, cJSON *args)
 {
     session_t *s = r->sess; /* sealed op: set by the op table check */
     if (s == NULL) {
         reply_err(r, "auth_required", "A paired session is required");
         return;
+    }
+    if (sign_in_required(r)) {
+        return; /* the role comes from the sign-in */
     }
     const cJSON *pw = cJSON_GetObjectItemCaseSensitive(args, "password");
     const char *password = cJSON_IsString(pw) ? pw->valuestring : NULL;
@@ -806,40 +926,6 @@ static void op_auth_elevate(req_t *r, cJSON *args)
     }
     uint32_t retry_s = 0;
     char msg[80];
-    if (trust_state() == TRUST_TRUSTED) {
-        /* an admin's password of the directory raises this session only; nothing is saved */
-        auth_um_user_t user;
-        auth_result_t res = auth_um_check(password, &user, &retry_s);
-        if (res == AUTH_OK && !um_role_is_admin(user.role)) {
-            res = AUTH_ERR_WRONG; /* another user's password: no admin (it was not counted as a failure) */
-        }
-        if (res == AUTH_OK) {
-            s->elev = true;
-            memcpy(s->elev_user, user.id, UM_ID_LEN);
-            s->elev_gen = user.gen;
-            s->role = CMD_ROLE_ADMIN;
-            ESP_LOGI(TAG, "%s %u: session is admin now (user management)", link_name(r->link), r->conn);
-        }
-        crypto_wipe(&user, sizeof(user));
-        switch (res) {
-        case AUTH_OK:
-            reply_ok(r, role_data("admin"));
-            return;
-        case AUTH_ERR_INVALID:
-            reply_err(r, "bad_request", "The password needs 1 to 128 characters");
-            return;
-        case AUTH_ERR_WRONG:
-            reply_err(r, "wrong_password", "That is not the password of an admin");
-            return;
-        case AUTH_ERR_LOCKED:
-            snprintf(msg, sizeof(msg), "Too many failed attempts. Please try again in %" PRIu32 " s", retry_s);
-            reply_error(r, r->link, r->conn, r->gen, "locked", msg, retry_s);
-            return;
-        default:
-            reply_err(r, "internal", "Internal error, please try again");
-            return;
-        }
-    }
     const auth_result_t res = auth_verify_admin_password(password, &retry_s);
     switch (res) {
     case AUTH_OK:
@@ -883,19 +969,10 @@ static void op_auth_drop(req_t *r, cJSON *args)
         reply_err(r, "auth_required", "A paired session is required");
         return;
     }
-    if (s->elev) {
-        /* trusted light: end the password elevation of this session (nothing was saved) */
-        s->elev = false;
-        crypto_wipe(s->elev_user, sizeof(s->elev_user));
-        s->elev_gen = 0;
-        s->role = session_role(s);
-        ESP_LOGI(TAG, "%s %u: password elevation ended", link_name(r->link), r->conn);
-        cJSON *data = role_data(s->role == CMD_ROLE_ADMIN ? "admin" : "user");
-        cJSON_AddStringToObject(data, "message", "This session is no longer admin.");
-        reply_ok(r, data);
-        return;
+    if (sign_in_required(r)) {
+        return; /* a trusted light: no paired phones, the role comes from the sign-in */
     }
-    if (s->token || trust_state() == TRUST_TRUSTED) {
+    if (s->token) {
         reply_err(r, "um_managed", "Users are managed in the Athena Home app.");
         return;
     }
@@ -981,14 +1058,23 @@ static cJSON *seq_data(uint32_t seq)
     return data;
 }
 
-/* After a new directory: web logins and password elevations of changed or removed users end (elevations at their
- * next request, session_role()). */
+/* After a new directory: web logins of changed or removed users end (and their sessions at their next request,
+ * session_role()). Joined: the light's own passwords and its phone table are gone; sessions of paired phones end. */
 static void um_after(bool joined, bool changed)
 {
     if (joined) {
         auth_um_joined(); /* the light's own passwords and web logins are gone */
-        if (phones_demote_all() != ESP_OK) {
-            ESP_LOGE(TAG, "the paired phones could not be saved as user phones");
+        uint8_t total = 0;
+        uint8_t admins = 0;
+        phones_count(&total, &admins);
+        if (phones_forget_all() != ESP_OK) {
+            ESP_LOGE(TAG, "the paired phones could not be deleted");
+        }
+        ESP_LOGI(TAG, "trusted: %u paired phones deleted", (unsigned)total);
+        for (int i = 0; i < SESSIONS_MAX; i++) {
+            if (s_sess[i].used && !s_sess[i].token) {
+                session_end(&s_sess[i], "the light joined the user management");
+            }
         }
         ops_notify(OPS_EV_PHONES | OPS_EV_USER_PW);
     }
@@ -998,6 +1084,18 @@ static void um_after(bool joined, bool changed)
 }
 
 /* {dir, k_dir_box} -> {seq}: a pending light gets K_dir and its first directory and is trusted. */
+/* Once, after the first um.join or um.directory (the deepest path of olp_worker: a directory taken, the grants and
+ * web logins checked): how much of its stack was never used. */
+static void log_worker_stack_once(void)
+{
+    static bool s_logged;
+    if (!s_logged) {
+        s_logged = true;
+        ESP_LOGI(TAG, "olp_worker stack after the first directory: %u of %d bytes never used",
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL), WORKER_STACK);
+    }
+}
+
 static void op_um_join(req_t *r, cJSON *args)
 {
     if (um_busy(r)) {
@@ -1017,6 +1115,7 @@ static void op_um_join(req_t *r, cJSON *args)
     }
     reply_ok(r, seq_data(seq));
     um_after(joined, changed);
+    log_worker_stack_once();
 }
 
 /* {dir} -> {seq}: a newer signed directory is stored, an older or equal one changes nothing. Anyone may carry it. */
@@ -1033,6 +1132,7 @@ static void op_um_directory(req_t *r, cJSON *args)
     }
     reply_ok(r, seq_data(seq));
     um_after(false, changed);
+    log_worker_stack_once();
 }
 
 typedef void (*op_fn_t)(req_t *r, cJSON *args);
@@ -1052,6 +1152,8 @@ static const struct {
     { "auth.drop", op_auth_drop, false },
     { "pair.open", op_pair_open, false },
     { "session.token", op_session_token, false },
+    { "session.login", op_session_login, false },
+    { "session.who", op_session_who, false },
     { "um.trust", op_um_trust, false },
     { "um.join", op_um_join, false },
     { "um.directory", op_um_directory, false },
@@ -1172,7 +1274,7 @@ static void handle_sealed(const olp_msg_t *m)
     heap_caps_free(pt);
 
     req_t r = { .link = link, .conn = m->conn, .gen = m->gen, .id = 0, .sess = s };
-    const cmd_role_t role = session_role(s); /* re-read on every request: an elevation, a new directory count at once */
+    const cmd_role_t role = session_role(s); /* re-read on every request: a new directory counts at once */
     if (role == CMD_ROLE_NONE) {
         const cJSON *id = cJSON_GetObjectItemCaseSensitive(req, "id");
         if (cJSON_IsNumber(id)) {
@@ -1187,6 +1289,10 @@ static void handle_sealed(const olp_msg_t *m)
     } else {
         s->role = role;
         peer_set_authenticated(link, m->conn, m->gen, true); /* tag, counter and phone (or token) passed */
+        if (s->grant_due) {
+            s->grant_due = false; /* the first sealed request proved pk_phone: only now the light remembers it */
+            trust_grant_note(s->pkh, s->phone_id, s->user_gen);
+        }
         if (link == OLP_LINK_BLE) {
             ble_note_authenticated_request(); /* Bluetooth only, see ble_had_authenticated_request() */
         }

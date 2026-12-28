@@ -14,16 +14,24 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
 
 **Use:**
 
-- Add a light: the browser's Bluetooth chooser, then a one-time pairing. Light and phone each show
+- **Nothing works without an account on this phone.** Users live on a gateway: without a gateway there are no
+  users. Until the phone is signed in, home offers only **Add a gateway**, the gateway card (Wi-Fi; Set up users
+  needs the gateway's clock), **Set up users** (only while a kept gateway has no user management; it creates the
+  first admin, and the phone is then signed in as that admin) and **Sign in**. No light tiles, no **Add a light**.
+- **The phone stays signed in.** The account row (token, the app's static key `pk_phone`, `pk_um`, directory, device
+  list) stays until **Sign out**; opening the app never asks for the password (see "When the app asks for the
+  password").
+- Add a light (**signed-in admins only**): the browser's Bluetooth chooser, then a one-time pairing. Light and phone each show
   a picture of red, green, blue and white stripes; if they look the same (the light's may be turned
   around), tap **Matches**. Hold the phone close to the light.
 - Pairing works only for 5 minutes after the light is plugged in (3 tries), or after an admin presses
   **Open pairing** in the app on an admin phone (Settings → Phones) or on the light's web page (Admin
   area → Phones). If the app says "Pairing is closed", unplug the light and plug it back in once
   (not several times quickly: 5 quick power cycles are a factory reset), or use **Open pairing**.
-- A new light is set up completely in the app: pair it (the first phone becomes the admin phone), then
-  Settings → Wi-Fi. With a user management (see "Users") a signed-in admin does it through a gateway instead:
-  **Add a light through a gateway**.
+- A new light is set up completely in the app by a signed-in admin: pair it next to the light, then the app trusts it
+  (`um.trust`, `device.add`, `um.join`) and opens it with the token; then Settings → Wi-Fi. If no gateway of the
+  user management is in reach, the light stays paired and untrusted: **Trust this light** finishes it later. Through
+  a gateway: **Add a light through a gateway**.
 - Afterwards the phone reconnects on its own and shows the same controls as the light's web page.
   The controls come from the light (`schema.json`) and are drawn by `ui.js`, which the light's own
   page uses as well. Light modes (Colour, Gradient, Rainbow, Christmas) are such controls: a control with
@@ -38,8 +46,9 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
   `OLUI.renderSettings`). Admin phones: Wi-Fi (status, Search, Connect, Forget Wi-Fi), Name (Rename),
   Phones (status, Open pairing, Forget all phones), Admin password, User password (set, remove; both not on a
   trusted light), Matrix test, Diagnostics (Show diagnostics, Show log), **Firmware** (drawn by the app, see below)
-  and Reset (Reset accounts & settings). User phones: Become admin. There is no **Sign out as admin** button any
-  more: signing out of the account does it (see "Users"). Everything works in the app, the firmware update
+  and Reset (Reset accounts & settings). Users see no settings. There is no **Become admin** any more: the role comes
+  only from the password used to sign in (the app skips `auth.elevate` items of older lights), and no **Sign out as
+  admin** button: signing out of the account does it (see "Users"). Everything works in the app, the firmware update
   too (the light's web page keeps its own upload). Shown only if the light lists `settings.schema` in `hello.ops`.
 - **Firmware** (admin phones only, lights that list `fw.status` in `hello.ops`; a card of the app itself, between
   Diagnostics and Reset, not part of `settings_schema.json`): the light's version (with "not confirmed yet" while the
@@ -104,7 +113,7 @@ published on GitHub Pages, works offline once opened, and needs no Wi-Fi on the 
 - **Reconnect:** when lights or gateways are stored but the browser hands out none of them (it does not remember
   devices between visits, e.g. Edge, or Chrome without the flag below), home shows a banner with **Reconnect**. It
   opens the chooser once: a gateway brings back every light it reaches over Wi-Fi, a paired light is found again
-  directly (a light not paired with this phone is not added: use **Add a light** next to it).
+  directly (a light not paired with this phone is not added: an admin uses **Add a light** next to it).
 - **Gateway card**: tap a gateway on the home screen. It shows the gateway's Wi-Fi (state, network, address, the
   last failure), whether its setup window is open (and for how many minutes), and offers Search (networks seen by
   the gateway), a password field, **Save**, **Forget network** and **Forget gateway** (on this phone only). Save
@@ -149,16 +158,67 @@ admin) each; the name is a label. The app never stores a password.
   the light's matrix by sight, **Matches**), then `um.trust`, `um.call device.add` and `um.join` (the app never sees
   `K_dir`), then asks you to set the light's Wi-Fi in its settings. A light paired the old way (this phone its admin phone) is trusted from its
   settings with **Trust this light** (over any route).
+- **Direct pairing** (next to the light) only for signed-in admins; through a gateway as before.
 - **Token session:** a signed-in phone opens a trusted light of the same kid (`hello.um.kid`) with `session.token`,
   directly or through any gateway; else a paired phone uses `session.start` as before. Before either, if the light's
   `hello.um.seq` is lower than the app's directory, the app sends `um.directory` first. The app keeps the newest
   directory it got (sign-in, renewal, user changes) as an opaque string and hands it to every light that needs it.
-- **Renewal:** whenever the app talks to the authority (gateway `hello.um.seq` above its directory's seq, or a token
-  with less than 30 days left) it calls `renew`: a role change gives a new token at once. A refusal (`auth_required`:
-  password changed or user removed) signs the phone out ("Please sign in again.").
+- **Renewal:** whenever a gateway is in reach and the token has less than 30 days left **or has expired** (or the
+  gateway's `hello.um.seq` is above the app's directory), the app calls `renew` silently: the authority takes an
+  expired token too (revocation is by gen, not age), and a role change gives a new token at once. A refusal
+  (`auth_required`: password changed or user removed) signs the phone out and the app asks for the password.
+- **Grants:** a light remembers a phone that opened it with a token (or with `session.login`) once its first sealed
+  request passed, so an expired
+  token still opens that light, with no time limit and no prompt, until a newer directory changes or removes the user
+  (see the light's README, "Grants"). So a lost phone can still open such a light until the light learns that its
+  user was changed or removed ("The price", there).
+- **Sign in at the light** (`session.login`, `startLoginSession` in `lib/client.js`): when a light refuses the token
+  (expired or `auth_required`), no gateway is in reach and the light has no grant for this phone, the app asks once
+  for the password and opens the light with it (`{pk_e, n_p, box}`, the box sealed to the light's `pk_d` from the
+  device list); the role is that user's. A wrong or old password gets no session and counts toward the light's lock.
+  Who the password belongs to (`user`, `name`, `role`) the app asks with the session's first sealed request,
+  `session.who`; the plain reply of `session.login` names nobody (it could be rewritten on the way). A missing or bad
+  `session.who` answer ends the session and changes nothing: see "Switching user at a light".
+- **Switching user at a light** (`accountSwitch`, `PendingPassword`, `finishPending` in `lib/um.js`): every light
+  knows all users, so a password of another user Y than the account's user X signs this phone in as Y:
+  - only after the light's sealed `session.who` answer (id, name and role, from its directory) does anything in the
+    account change: then it becomes Y, X's token is dropped (X is signed out on this phone; X's paired admin lights
+    that are not trusted get `pending_drop`, as at Sign out);
+    `pk_um`, the directory, the device list and the static key stay. The login session to this light goes on as Y;
+    the light stores Y's grant after the first sealed request. Toast "Signed in as <name>".
+  - Y has no token yet: the account row has `token: null` (**pending**). A pending account opens lights only with
+    `session.login`, adds no lights and manages no users; the Account card shows Sign in (to finish) and Sign out.
+  - **The only password the app ever keeps:** Y's password, **in memory only** (never in IndexedDB, never in a log),
+    until the app closes, a token for Y arrives, a wrong password is answered, or Sign out. With it the app opens
+    other lights by `session.login` without asking, and at the next gateway in reach (the home list's gateway
+    connection, or the gateway a light was opened through) it signs in silently with `um.login` (the pinned `pk_um`,
+    the account's own static key; the gateway still needs the phone at −75 dBm, `too_far` tries again later). Then
+    the account has Y's token and the password is gone.
+  - After a restart (no password in memory) the app asks once: at the next light ("Sign in at the light"; a light
+    cannot use a grant without a token), or with Sign in on the Account card near a gateway.
+  - The same user as the account: nothing changes and nothing is kept.
+  - A reply that lands after the switch (a renewal of X still under way) changes nothing: a token is taken only for
+    the account's own user and never into a pending account, and every write after an await reads the account row
+    again first (`accountAfter` in `lib/um.js`).
+- **When the app asks for the password** (`passwordPrompt` in `lib/um.js`):
+
+  | Case | Asks |
+  | --- | --- |
+  | First sign-in on this phone | yes |
+  | After **Sign out** | yes |
+  | `renew` answers `auth_required` (password changed, user removed) | yes (signed out) |
+  | A light refuses the token (expired or `auth_required`), no gateway in reach, no grant | once: "Sign in at the light", then `session.login` |
+  | A pending account (switched at a light), no password in memory (after a restart): at a light / near a gateway | once: "Sign in at the light" / Sign in on the Account card |
+  | Opening the app; an expired token with a gateway in reach (silent `renew`); an expired token on a light with a grant; a pending account with its password in memory; every other case | never |
+
+  The app never keeps the password, not even in memory after the request, except a pending account's (above).
+- **Lights rows:** for a trusted light of this phone's kid the app removes `phone_id` and `key` from its `lights` row
+  (no DB version change; `trustedRowsToClean` in `lib/um.js`, at every open and right after Trust this light): a
+  trusted light has no paired phones. `putLight` takes a row without both only with `trusted: true`.
 - **A light refusing the token** (`auth_required`, `bad_token`, `expired`; at `session.token` or any later request of
-  the light screen; `tokenRefusal` / `tokenSessionOnce` in `lib/um.js`): the app renews once (on this gateway
-  connection, else the nearest gateway) and opens the light again. A refused renewal, or a second refusal right after
+  the light screen; `tokenRefusal` / `openTrusted` in `lib/um.js`): the app renews once, quietly (on this gateway
+  connection, else a stored gateway in reach; never the chooser) and opens the light again; with no gateway in reach
+  it asks once at the light (see the table above). A refused renewal, or a second refusal right after
   one, says "Please sign in again." — never "pair again", which is only for paired phones.
 - **Device list:** `device.list` that does not fit one gateway answer comes with `more: true`; the gateway has no
   paging yet, so the app shows what came and says once that some lights are missing.
@@ -276,18 +336,30 @@ ECDH(`sk_phone`, `pk_de`) ‖ ECDH(e, `pk_de`) ‖ ECDH(e, `pk_d`), salt = `n_p`
 `k_p2d`/`k_d2p` = HKDF-SHA256 with `OLP1 token p2d` / `OLP1 token d2p`; `pk_d` from the user management's device list.
 Frames and counters as above. The light checks the token on every sealed request (see the
 [firmware README](../devices/outdoor-light/firmware/README.md#user-management)); a failure answers `auth_required`
-and ends the session.
+and ends the session. An expired token (or one whose gen is behind) still opens a light that holds a grant for this
+phone's `pk_phone` and user.
+
+**Login session** (a trusted light, a signed-in phone whose token the light refuses, no gateway in reach):
+`session.login{pk_e, n_p, box}` → `{pk_de, n_d}`, then the first sealed request `session.who{}` → `{user, name, role}`; box = base64url(iv 12 ‖ AES-256-GCM(K, iv, AAD `session.login`,
+`pk_phone` ‖ password)), K = HKDF-SHA256(ECDH(e, `pk_d`), salt `n_p`, `athena-light-login-v1`); IKM = ECDH(phone,
+`pk_de`) ‖ ECDH(e, `pk_de`) ‖ ECDH(e, `pk_d`) (bound to the account's static key, as for the token session), salt = `n_p` ‖ `n_d` ‖ SHA-256(box bytes), `k_p2d`/`k_d2p` = HKDF-SHA256 with
+`OLP1 login p2d` / `OLP1 login d2p`. Frames and counters as above. Only the sealed `session.who` answer names the user
+(the plain reply is not authenticated); the session counts only once it verified (16 hex digits, `admin` / `user`, a
+name of 1–32 bytes), else the app drops it.
 
 | Op                                             | Role         | Args → reply                                                                                                                           |
 | ---------------------------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `hello`                                        | none (plain) | → `{proto, mtu, dev, pairing{open, runs_left, window_min}, ops, um?}`; no `mtu` over a gateway link (over a relay the app ignores it); `um: {kid, seq}` while the light is pending (seq 0) or trusted |
-| `session.token`                                | none (plain) | `{token, pk_e, n_p}` → `{pk_de, n_d}`: token session (above); `not_trusted`, `not_joined`, `wrong_um`, `bad_token`, `expired`, `auth_required` |
+| `session.token`                                | none (plain) | `{token, pk_e, n_p}` → `{pk_de, n_d}`: token session (above), also with an expired token and a grant; `not_trusted`, `not_joined`, `wrong_um`, `bad_token`, `expired`, `auth_required` |
+| `session.login`                                | none (plain) | `{pk_e, n_p, box}` → `{pk_de, n_d}`: login session (above); `not_trusted`, `not_joined`, `bad_request`, `bad_box`, `wrong_password`, `locked` (`retry_after`) |
+| `session.who`                                  | user (token or login session) | `{}` → `{user, name, role}`: the session's user, sealed; a paired phone's session gets `not_um` |
+| `session.start`, `pair.start` / `pair.nonce` / `pair.confirm`, `pair.open`, `auth.elevate`, `auth.drop` on a trusted light | — | `sign_in_required` ("Sign in in the Athena Home app") |
 | `um.directory`                                 | none (plain) | `{dir}` → `{seq}`: a newer signed directory is stored, an older or equal one changes nothing; `not_trusted`, `not_joined`, `wrong_um`, `bad_signature`, `bad_request` |
 | `um.join`                                      | none (plain) | `{dir, k_dir_box}` → `{seq}`: a pending light gets `K_dir` and the directory and is trusted; `not_trusted`, `bad_box`, `wrong_um`, `bad_signature` |
 | `um.trust`                                     | admin (paired phone) | `{pk_um}` → `{pk_d, kid}`: the light becomes pending; a token session gets `forbidden`; `um_exists` |
 | `schema.get`, `state.get`, `state.set{values}` | user         | light controls and values                                                                                                              |
-| `auth.elevate`                                 | user         | `{password}` → `{role:"admin"}`; a wrong one counts toward the login block; on a trusted light an admin's password of the directory raises this session only (nothing saved) |
-| `auth.drop`                                    | admin        | → `{role:"user", message}`; this phone becomes a user phone (saved); `last_admin` without an admin password while it is the only admin phone; trusted light: ends a password elevation, `um_managed` for a token session; sent by the app's Sign out |
+| `auth.elevate`                                 | user         | `{password}` → `{role:"admin"}`; untrusted lights only (the app never sends it); a wrong one counts toward the login block |
+| `auth.drop`                                    | admin        | → `{role:"user", message}`; untrusted lights only: this phone becomes a user phone (saved); `last_admin` without an admin password while it is the only admin phone; sent by the app's Sign out |
 | `settings.schema`                              | user         | → the settings description (below)                                                                                                     |
 | `pair.open`                                    | admin        | → `{open, runs_left, window_min, message}`                                                                                             |
 | `phones.get`                                   | admin        | → `{text}`: number of phones and admin phones, pairing open or closed                                                                  |

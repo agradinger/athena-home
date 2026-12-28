@@ -40,7 +40,8 @@ for (const [label, url] of [
 test("um_format.h labels equal the vector labels (every key schedule and signature input)", () => {
   const h = readFileSync(new URL("../../shared/components/um_format/include/um_format.h", import.meta.url), "utf8");
   const names = { token: "TOKEN", dir: "DIR", cert: "CERT", kdir: "KDIR", box_p2g: "BOX_P2G", box_g2p: "BOX_G2P",
-    call_p2g: "CALL_P2G", call_g2p: "CALL_G2P", route: "ROUTE", route_msg: "ROUTE_MSG", tok_p2d: "TOK_P2D", tok_d2p: "TOK_D2P" };
+    call_p2g: "CALL_P2G", call_g2p: "CALL_G2P", route: "ROUTE", route_msg: "ROUTE_MSG", tok_p2d: "TOK_P2D", tok_d2p: "TOK_D2P",
+    login: "LOGIN", login_p2d: "LOGIN_P2D", login_d2p: "LOGIN_D2P", login_aad: "LOGIN_AAD" };
   assert.deepEqual(Object.keys(V.labels).sort(), Object.keys(names).sort());
   for (const [k, c] of Object.entries(names)) {
     const m = h.match(new RegExp(`#define UM_L_${c} "([^"]*)"`));

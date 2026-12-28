@@ -495,7 +495,7 @@ TEST_CASE("ops: plain, sealed, roles, unknown", "[ble]")
 {
     const cmd_op_t *op = NULL;
     const char *plain[] = { "hello",        "session.start", "pair.start",   "pair.nonce",
-                            "pair.confirm", "pair.cancel",   "session.token", "um.join",
+                            "pair.confirm", "pair.cancel",   "session.token", "session.login", "um.join",
                             "um.directory" };
     for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
         TEST_ASSERT_EQUAL(CMD_OP_OK, cmd_op_check(plain[i], false, CMD_ROLE_NONE, &op));
@@ -503,7 +503,7 @@ TEST_CASE("ops: plain, sealed, roles, unknown", "[ble]")
         TEST_ASSERT_FALSE(op->sealed);
         TEST_ASSERT_EQUAL(CMD_OP_OK, cmd_op_check(plain[i], true, CMD_ROLE_USER, NULL));
     }
-    const char *user[] = { "schema.get", "state.get", "state.set", "auth.elevate", "settings.schema" };
+    const char *user[] = { "session.who", "schema.get", "state.get", "state.set", "auth.elevate", "settings.schema" };
     for (size_t i = 0; i < sizeof(user) / sizeof(user[0]); i++) {
         TEST_ASSERT_EQUAL(CMD_OP_AUTH_REQUIRED, cmd_op_check(user[i], false, CMD_ROLE_NONE, &op));
         TEST_ASSERT_NULL(op);
@@ -544,7 +544,7 @@ TEST_CASE("ops: plain, sealed, roles, unknown", "[ble]")
     TEST_ASSERT_EQUAL_STRING("forbidden", cmd_op_error(CMD_OP_FORBIDDEN));
     TEST_ASSERT_NULL(cmd_op_error(CMD_OP_OK));
 
-    TEST_ASSERT_EQUAL_UINT32(39, cmd_op_count());
+    TEST_ASSERT_EQUAL_UINT32(41, cmd_op_count());
     /* every op of the table is in exactly one of the lists above */
     TEST_ASSERT_EQUAL_UINT32(sizeof(plain) / sizeof(plain[0]) + sizeof(user) / sizeof(user[0]) +
                                  sizeof(admin) / sizeof(admin[0]),

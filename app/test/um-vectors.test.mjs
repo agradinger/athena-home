@@ -102,17 +102,32 @@ test("directories: header, GCM under K_dir, signature, lower seq, wrong kid, tam
   assert.ok(lower.seq < main.seq);
   const tampered = V.directory.cases.find((c) => c.name === "tampered");
   assert.throws(() => open(K, H(main.iv), B(tampered.dir).subarray(0, 51), B(tampered.dir).subarray(51, 51 + main.ct_len)));
-  assert.equal(V.directory.cases.find((c) => c.name === "largest").len, 605);
-  // the directory's users are the TEST users
+  // the largest: 8 users with 32-byte names and 8 gateways; as base64url inside one 4096-byte message
+  const largest = V.directory.cases.find((c) => c.name === "largest");
+  assert.equal(largest.len, 869);
+  assert.equal(largest.dir.length, 1159);
+  assert.ok(JSON.stringify({ id: 4294967295, op: "um.join", args: { dir: largest.dir, k_dir_box: "x".repeat(167) } }).length < 4096);
+  // the directory's users are the TEST users, with their names
+  const users = (plain) => {
+    const out = [];
+    let o = 1;
+    for (let i = 0; i < plain[0]; i++) {
+      const nl = plain[o + 13];
+      out.push({ id: plain.subarray(o, o + 8).toString("hex"), gen: plain.readUInt32BE(o + 8), role: plain[o + 12],
+        name: plain.subarray(o + 14, o + 14 + nl).toString("utf8"), verifier: plain.subarray(o + 14 + nl, o + 46 + nl).toString("hex") });
+      o += 46 + nl;
+    }
+    return { out, rest: plain.subarray(o) };
+  };
   const plain = H(main.plaintext_hex);
   assert.equal(plain[0], V.users.length);
-  V.users.forEach((u, i) => {
-    const o = 1 + i * 45;
-    assert.equal(plain.subarray(o, o + 8).toString("hex"), u.id);
-    assert.equal(plain.readUInt32BE(o + 8), u.gen);
-    assert.equal(plain[o + 12], u.role);
-    assert.equal(plain.subarray(o + 13, o + 45).toString("hex"), u.verifier);
-  });
+  const got = users(plain);
+  assert.deepEqual(got.out, V.users.map((u) => ({ id: u.id, gen: u.gen, role: u.role, name: u.name, verifier: u.verifier })));
+  assert.equal(got.rest[0], 1, "then one gateway");
+  const big = users(H(largest.plaintext_hex));
+  assert.ok(big.out.every((u) => Buffer.byteLength(u.name, "utf8") === 32));
+  assert.equal(big.out.length, 8);
+  assert.equal(big.rest.length, 1 + 8 * 14);
 });
 
 test("certificates: signature over the label and the first 84 bytes", () => {
@@ -218,6 +233,81 @@ test("session.token: both sides derive the same keys; the sealed frames open", (
   }
   assert.equal(B(s.args.pk_e).toString("hex"), s.e.pk);
   assert.equal(B(s.reply.pk_de).toString("hex"), s.e_d.pk);
+});
+
+test("session.login: only the light's S_d opens the box; both sides derive the same keys; wrong and tampered boxes", () => {
+  const L = V.session_login;
+  const pkD = H(L.pk_d);
+  const pkE = pubOf(L.e.d);
+  assert.equal(pkE.toString("hex"), L.e.pk);
+  assert.equal(pubOf(V.keys.sd.d).toString("hex"), L.pk_d);
+  const zPhone = ecdh(L.e.d, pkD);
+  const zLight = ecdh(V.keys.sd.d, pkE);
+  assert.ok(zPhone.equals(zLight));
+  const K = hkdf(zLight, H(L.n_p), V.labels.login);
+  assert.equal(K.toString("hex"), L.K);
+  const openBox = (b64) => { const raw = B(b64); return open(K, raw.subarray(0, 12), Buffer.from(V.labels.login_aad), raw.subarray(12)); };
+  for (const c of [L.user, L.admin, L.wrong_password]) {
+    const pt = openBox(c.box);
+    assert.equal(pt.toString("hex"), c.pt_hex);
+    assert.equal(pt.subarray(0, 65).toString("hex"), V.keys.phone.pk);
+    assert.equal(pt.subarray(65).toString("utf8"), c.password);
+    assert.equal(sha256(B(c.box)).toString("hex"), c.box_sha256);
+  }
+  const verifierOf = (pw) => pbkdf2Sync(Buffer.from(pw, "utf8"), H(V.salt), V.iter, 32, "sha256").toString("hex");
+  assert.equal(verifierOf(L.user.password), V.users.find((u) => u.id === L.user.user).verifier);
+  assert.equal(verifierOf(L.admin.password), V.users.find((u) => u.id === L.admin.user).verifier);
+  assert.ok(V.users.every((u) => u.verifier !== verifierOf(L.wrong_password.password)));
+  assert.throws(() => openBox(L.tampered.box));
+  assert.throws(() => openBox(L.other_light.box));
+  // session keys: the phone from its static key and e with pk_de, pk_d; the light from e_d (with pk_phone of the box
+  // and pk_e) and S_d
+  const pkDe = pubOf(L.e_d.d);
+  assert.equal(pkDe.toString("hex"), L.e_d.pk);
+  const phoneIkm = Buffer.concat([ecdh(V.keys.phone.d, pkDe), ecdh(L.e.d, pkDe), ecdh(L.e.d, pkD)]);
+  const lightIkm = Buffer.concat([ecdh(L.e_d.d, H(L.pk_phone)), ecdh(L.e_d.d, pkE), ecdh(V.keys.sd.d, pkE)]);
+  assert.equal(Buffer.concat([H(L.Z1), H(L.Z2), H(L.Z3)]).toString("hex"), L.ikm_hex);
+  assert.deepEqual(Object.keys(L.reply).sort(), ["n_d", "pk_de"], "the plain reply says nothing about the user");
+  assert.equal(L.who.user, L.user.user, "session.who (sealed) names the user of the password");
+  assert.equal(L.who.role, L.user.role === 3 ? "admin" : "user", "its role");
+  assert.equal(L.who.name, V.users.find((u) => u.id === L.user.user).name, "and its name, from the directory");
+  assert.ok(phoneIkm.equals(lightIkm));
+  assert.equal(lightIkm.toString("hex"), L.ikm_hex);
+  const salt = Buffer.concat([H(L.n_p), H(L.n_d), sha256(B(L.args.box))]);
+  assert.equal(salt.toString("hex"), L.salt_hex);
+  assert.equal(hkdf(lightIkm, salt, V.labels.login_p2d).toString("hex"), L.k_p2d);
+  assert.equal(hkdf(lightIkm, salt, V.labels.login_d2p).toString("hex"), L.k_d2p);
+  assert.equal(L.args.box, L.user.box);
+});
+
+test("grants: pkh is SHA-256(pk_phone)[0..16]; the blob layout; the cases follow the README rules", () => {
+  const G = V.grants;
+  assert.equal(sha256(H(V.keys.phone.pk)).subarray(0, 16).toString("hex"), G.pkh);
+  assert.equal(sha256(H(G.phone_other.pk)).subarray(0, 16).toString("hex"), G.pkh_other);
+  const blob = H(G.blob.hex);
+  assert.equal(blob[0], 1);
+  assert.equal(blob[1], G.blob.grants.length);
+  assert.equal(blob.length, 2 + 32 * G.blob.grants.length);
+  G.blob.grants.forEach((g, i) => {
+    const e = blob.subarray(2 + 32 * i, 34 + 32 * i);
+    assert.equal(e.subarray(0, 16).toString("hex"), g.pkh);
+    assert.equal(e.subarray(16, 24).toString("hex"), g.user);
+    assert.equal(e.readUInt32BE(24), g.gen);
+    assert.equal(e.readUInt32BE(28), g.used);
+  });
+  assert.equal(G.empty_hex, "0100");
+  // the rule, independently: a valid token counts; else (expired or gen behind) a grant of this phone and user with
+  // the user's current gen; else the token's own error
+  const dir = V.users; // the directory "directory" holds these users with these gens
+  for (const c of G.cases) {
+    const tok = V.token.cases.find((t) => t.name === c.token).fields;
+    const user = dir.find((u) => u.id === tok.user);
+    const expired = c.now >= tok.exp;
+    const behind = tok.gen < user.gen;
+    let got = expired ? "expired" : behind ? "auth_required" : "ok";
+    if (got !== "ok" && c.grants.some((g) => g.pkh === G.pkh && g.user === tok.user && g.gen === user.gen)) got = "ok";
+    assert.equal(got, c.expect, c.name);
+  }
 });
 
 test("time floor cases follow the README rules", () => {

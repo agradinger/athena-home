@@ -331,8 +331,8 @@ static bool op_state_set(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_er
     return *data != NULL || no_memory(err);
 }
 
-/* The settings description; a trusted light leaves out the groups of its own passwords (the user management
- * manages the users). */
+/* The settings description; a trusted light leaves out the groups of its own passwords and its phones (the user
+ * management manages the users; a trusted light has no paired phones). */
 static bool op_settings_schema(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)args;
@@ -347,7 +347,8 @@ static bool op_settings_schema(const cJSON *args, ops_ctx_t *ctx, cJSON **data, 
         while (g != NULL) {
             cJSON *next = g->next;
             const cJSON *id = cJSON_GetObjectItemCaseSensitive(g, "id");
-            if (cJSON_IsString(id) && (strcmp(id->valuestring, "admin") == 0 || strcmp(id->valuestring, "user_pw") == 0)) {
+            if (cJSON_IsString(id) && (strcmp(id->valuestring, "admin") == 0 || strcmp(id->valuestring, "user_pw") == 0 ||
+                                      strcmp(id->valuestring, "phones") == 0)) {
                 cJSON_Delete(cJSON_DetachItemViaPointer(groups, g));
             }
             g = next;

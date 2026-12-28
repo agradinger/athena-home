@@ -3,7 +3,8 @@
  * app/test/vectors/um-v1.json (node:crypto generator, TEST keys and TEST passwords only): token, directory,
  * certificate and k_dir_box layouts and their signed bytes (also tampered, wrong kid, lower seq), the plaintext rules,
  * the HKDF and MAC inputs of the boxes, the route MAC and session.token, the token check, the time floor cases, the
- * role mapping, the password lookup with the failure lock and web sessions with user id and gen. Signatures, ECDH,
+ * role mapping, the password lookup with the failure lock and web sessions with user id and gen, the session.login
+ * box and keys, the grants (blob, note, prune) and the token admission with a grant. Signatures, ECDH,
  * HKDF and GCM themselves are checked by the node test of the vectors and on the device (lamp_crypto).
  */
 #include <string.h>
@@ -107,106 +108,139 @@ static const char *V_TOKEN_BAD_5 =
     "89f6631551441174b031cb6e079d2a2c28a03cddbcbc8f50203e94666504ec89b99c444bdbda52a8b5cd20271bf3d4c5"
     "d27010fd1ee00c";
 static const char *V_DIR =
-    "AZq86NHeVF5HAAAABWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrACn7f5TSlxQnlK4tljrWvBnq1nXXZbg"
-    "qyp9i0gVTUa9KYqIO-cuSAjh_1qfENy9BUAW3y7FX-uyze4AJh6rgFIn5rXo4e0LaH5bav-_FmInNG1x27LpinkSctjwmWAy"
-    "Y9e-kH6XW8zAlojmpBlJSKkYIHb4jkXluK9fiRWLW-0ww7JQ54sAWCO2jEJIEJ18fLrsTarEsIK0AXe6NpzFRxlFfjGsW7Mm"
-    "KsiZS1mbJSR36ObAKXRbJ3W82U69uf3zq-1MhCtHCQ_-ECHeapCIZ-BcWySWhCzLLo8pYB4yCm1hYP4H1-qU3H4C";
+    "AZq86NHeVF5HAAAABWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrADT7f5TSlxQnlK4tljrWvDF8_V5YhZz"
+    "xdX3uOrRDK3rdw3InNiyF1E7QzGlYDdzmebdeixu4QiEBQB2PS3FU9ZMgUW5vnysdO7tyk9pIXOG1ewFWg1aDVrTqupZNE5g"
+    "Bwjp5Bax_p6jFUDwhwlCskMjoNgNuhP0LBSFcLksC_F8-xnMNTljNBgOlGOd0jrduGd-qJn0nlOJOHBUTVs-i8Ehu2dqTY-3"
+    "J-9D_rC7NsfNEziy1JcRbh_5Gixf1r9Eo34KPF_fI4Kn3f3EAW7RBhYILYFkNMwB_mej3UZcwqxmhYT903KY3bZdt0uuOMDo"
+    "uUqguKAyoBvF_Imzk-KATtYyZbtBs25fcmpiowN_LUQiioOfWT4";
 static const char *V_DIR_HEADER =
     "019abce8d1de545e470000000569585c005a17c0ffee0123456789abcdef012345000003e8a1a2a3a4a5a6a7a8a9aaab"
-    "ac00a7";
+    "ac00d3";
 static const char *V_DIR_PLAIN =
-    "03a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32b2b2"
-    "b2b2b2b2b2b20000000401dc6136d9d542e3ed91a71c94b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3"
-    "c3c3c30000000201e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e6"
-    "80404407320fdb";
+    "03a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f32b2b2b2b2b2b2b2b200000004010b5573657220287465737429dc6136d9d542e3ed91a71c94"
+    "b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3c3c3c30000000201125365636f6e642075736572202874"
+    "65737429e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e680404407"
+    "320fdb";
 static const char *V_DIR_CT =
-    "edfe534a5c509e52b8b658eb5af067ab59d75d96e0ab2a7d8b48154d46bd298a883be72e4808e1ff5a9f10dcbd054016"
-    "df2ec55febb2cdee00261eab805227e6b5e8e1ed0b687e5b6affbf166227346d71dbb2e98a791272d8f099603263d7be"
-    "907e975bccc09688e6a4194948a9182076f88e45e5b8af5f89158b5bed30c3b250e78b005823b68c4248109d7c7cbaec"
-    "4daac4b082b40177ba369cc54719457e31ac5bb3262ac8";
+    "edfe534a5c509e52b8b658eb5af0c5f3f579621673c5d5f7b8ead10cadeb770dc89cd8b217513b4331a560377399e6dd"
+    "7a2c6ee108840500763d2dc553d64c8145b9be7cac74eeedca4f69217386d5ec055a0d5a0d5ad3aaea59344e600708e9"
+    "e416b1fe9ea31540f0870942b24323a0d80dba13f42c148570b92c0bf17cfb19cc35396334180e94639dd23addb8677e"
+    "a899f49e53893870544d5b3e8bc121bb676a4d8fb727ef43feb0bb36c7cd1338b2d497116e1ff91a2c5fd6bf44a37e0a"
+    "3c5fdf2382a7ddfdc4016ed10616082d816434";
 static const char *V_DIR_SIGNED =
     "617468656e612d6469722d76310a019abce8d1de545e470000000569585c005a17c0ffee0123456789abcdef01234500"
-    "0003e8a1a2a3a4a5a6a7a8a9aaabac00a7edfe534a5c509e52b8b658eb5af067ab59d75d96e0ab2a7d8b48154d46bd29"
-    "8a883be72e4808e1ff5a9f10dcbd054016df2ec55febb2cdee00261eab805227e6b5e8e1ed0b687e5b6affbf16622734"
-    "6d71dbb2e98a791272d8f099603263d7be907e975bccc09688e6a4194948a9182076f88e45e5b8af5f89158b5bed30c3"
-    "b250e78b005823b68c4248109d7c7cbaec4daac4b082b40177ba369cc54719457e31ac5bb3262ac8";
+    "0003e8a1a2a3a4a5a6a7a8a9aaabac00d3edfe534a5c509e52b8b658eb5af0c5f3f579621673c5d5f7b8ead10cadeb77"
+    "0dc89cd8b217513b4331a560377399e6dd7a2c6ee108840500763d2dc553d64c8145b9be7cac74eeedca4f69217386d5"
+    "ec055a0d5a0d5ad3aaea59344e600708e9e416b1fe9ea31540f0870942b24323a0d80dba13f42c148570b92c0bf17cfb"
+    "19cc35396334180e94639dd23addb8677ea899f49e53893870544d5b3e8bc121bb676a4d8fb727ef43feb0bb36c7cd13"
+    "38b2d497116e1ff91a2c5fd6bf44a37e0a3c5fdf2382a7ddfdc4016ed10616082d816434";
 static const char *V_DIR_SIG =
-    "994b599b252477e8e6c029745b2775bcd94ebdb9fdf3abed4c842b47090ffe1021de6a908867e05c5b2496842ccb2e8f"
-    "29601e320a6d6160fe07d7ea94dc7e02";
+    "cc01fe67a3dd465cc2ac668584fdd37298ddb65db74bae38c0e8b94aa0b8a032a01bc5fc89b393e2804ed63265bb41b3"
+    "6e5f726a62a3037f2d44228a839f593e";
 static const char *V_DIR_LOWER =
-    "AZq86NHeVF5HAAAABGlXCoBaF8D_7gEjRWeJq83vASNFAAAD6LGys7S1tre4ubq7vACnoq1xF4E1_GltXFEm1DkA9D8g_5Lu"
-    "QLevkxaOlG4uPFcdfQ2xujMOnHiFpsv7RKOUu3PNK1tAGnMenCeB-ls5dyG0jA1Hxv_EYdKjK5Enrg6X7wJWVJh_f_Q6UVqc"
-    "uCEW15lDd1J5KfWkEcMpiiXnU7QhfjJZxr7NmbKMTZ88exRZKpQYknRRzyC5eHDHH_Oriwzf8UrOeZFA5NoSgNjJxZ5lrqbi"
-    "6XhSbOON4og0QQkcDGKmJja2kIcBydyRpUuHFOc8Lq53g1BNvD7bqhksuoQMcLuEslaylByhXkanC8G2scKGA6a8";
+    "AZq86NHeVF5HAAAABGlXCoBaF8D_7gEjRWeJq83vASNFAAAD6LGys7S1tre4ubq7vADToq1xF4E1_GltXFEm1DmirJOOwBJ9"
+    "LkgloLRK1YV4YtBd2jIt5WrUIBO_1iA12AVfHnFmlbh20p1ogBTvKd9SENHl05zg2mhywWJ1HICGT4_jbr3l07u-p8aT_HTO"
+    "3P5Bo_Fl0gAaqj2yMtMicM_c0xrUSmRIUgUXYB4rHYNwQ7_F-CZ7_k_p1wFsutdm2y45bj_v35vzQD71DUBf5di4Sv_rjMkR"
+    "RIol7sI-sjzcg2q5ca9-EI_Rsp2RohBcR4m0Bp36eXMpftkmI4a6WLAQc3RvBV1xkZg0MWoVq390N7cez-QZaTMvi-9ebreK"
+    "BSX7DuYcQPX_2rfCmzoUG2Fmm3-DA6NKqBX3xBXfS-RI0PR3mss";
 static const char *V_DIR_WRONG_KID =
-    "AbwvjUW-JMTuAAAACWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrACn7f5TSlxQnlK4tljrWvBnq1nXXZbg"
-    "qyp9i0gVTUa9KYqIO-cuSAjh_1qfENy9BUAW3y7FX-uyze4AJh6rgFIn5rXo4e0LaH5bav-_FmInNG1x27LpinkSctjwmWAy"
-    "Y9e-kH6XW8zAlojmpBlJSKkYIHb4jkXluK9fiRWLW-0ww7JQ54sAWCO2jEJIEJ18fLrsTarEsIK0AdxcE_EKJlSEqBoTw8-7"
-    "WxEnClbLVm6_xb4LxtcigDIZHdl7bxng02BzhU2xj3PWSqrF02CF4mHjyZBjI8FGJrrIG4aGT1rEbXQ9LQ1VqyuH";
+    "AbwvjUW-JMTuAAAACWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrADT7f5TSlxQnlK4tljrWvDF8_V5YhZz"
+    "xdX3uOrRDK3rdw3InNiyF1E7QzGlYDdzmebdeixu4QiEBQB2PS3FU9ZMgUW5vnysdO7tyk9pIXOG1ewFWg1aDVrTqupZNE5g"
+    "Bwjp5Bax_p6jFUDwhwlCskMjoNgNuhP0LBSFcLksC_F8-xnMNTljNBgOlGOd0jrduGd-qJn0nlOJOHBUTVs-i8Ehu2dqTY-3"
+    "J-9D_rC7NsfNEziy1JcRbh_5Gixf1r9Eo34KPF_fzUUZML2N2eZxyCSLBHNqtjRJyTEAeiaGDlbSt-od6No-4N1pjYgML3UM"
+    "itAWtiVZ7ujeyO3HJfNtXCh_E-D-SPtSNVOtYKaljsWBTMxsWQo";
 static const char *V_DIR_TAMPERED =
-    "AZq86NHeVF5HAAAABWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrACn7f5TSlxRnlK4tljrWvBnq1nXXZbg"
-    "qyp9i0gVTUa9KYqIO-cuSAjh_1qfENy9BUAW3y7FX-uyze4AJh6rgFIn5rXo4e0LaH5bav-_FmInNG1x27LpinkSctjwmWAy"
-    "Y9e-kH6XW8zAlojmpBlJSKkYIHb4jkXluK9fiRWLW-0ww7JQ54sAWCO2jEJIEJ18fLrsTarEsIK0AXe6NpzFRxlFfjGsW7Mm"
-    "KsiZS1mbJSR36ObAKXRbJ3W82U69uf3zq-1MhCtHCQ_-ECHeapCIZ-BcWySWhCzLLo8pYB4yCm1hYP4H1-qU3H4C";
+    "AZq86NHeVF5HAAAABWlYXABaF8D_7gEjRWeJq83vASNFAAAD6KGio6SlpqeoqaqrrADT7f5TSlxRnlK4tljrWvDF8_V5YhZz"
+    "xdX3uOrRDK3rdw3InNiyF1E7QzGlYDdzmebdeixu4QiEBQB2PS3FU9ZMgUW5vnysdO7tyk9pIXOG1ewFWg1aDVrTqupZNE5g"
+    "Bwjp5Bax_p6jFUDwhwlCskMjoNgNuhP0LBSFcLksC_F8-xnMNTljNBgOlGOd0jrduGd-qJn0nlOJOHBUTVs-i8Ehu2dqTY-3"
+    "J-9D_rC7NsfNEziy1JcRbh_5Gixf1r9Eo34KPF_fI4Kn3f3EAW7RBhYILYFkNMwB_mej3UZcwqxmhYT903KY3bZdt0uuOMDo"
+    "uUqguKAyoBvF_Imzk-KATtYyZbtBs25fcmpiowN_LUQiioOfWT4";
 static const char *V_DIR_TAMPERED_SIGNED =
     "617468656e612d6469722d76310a019abce8d1de545e470000000569585c005a17c0ffee0123456789abcdef01234500"
-    "0003e8a1a2a3a4a5a6a7a8a9aaabac00a7edfe534a5c519e52b8b658eb5af067ab59d75d96e0ab2a7d8b48154d46bd29"
-    "8a883be72e4808e1ff5a9f10dcbd054016df2ec55febb2cdee00261eab805227e6b5e8e1ed0b687e5b6affbf16622734"
-    "6d71dbb2e98a791272d8f099603263d7be907e975bccc09688e6a4194948a9182076f88e45e5b8af5f89158b5bed30c3"
-    "b250e78b005823b68c4248109d7c7cbaec4daac4b082b40177ba369cc54719457e31ac5bb3262ac8";
+    "0003e8a1a2a3a4a5a6a7a8a9aaabac00d3edfe534a5c519e52b8b658eb5af0c5f3f579621673c5d5f7b8ead10cadeb77"
+    "0dc89cd8b217513b4331a560377399e6dd7a2c6ee108840500763d2dc553d64c8145b9be7cac74eeedca4f69217386d5"
+    "ec055a0d5a0d5ad3aaea59344e600708e9e416b1fe9ea31540f0870942b24323a0d80dba13f42c148570b92c0bf17cfb"
+    "19cc35396334180e94639dd23addb8677ea899f49e53893870544d5b3e8bc121bb676a4d8fb727ef43feb0bb36c7cd13"
+    "38b2d497116e1ff91a2c5fd6bf44a37e0a3c5fdf2382a7ddfdc4016ed10616082d816434";
 static const char *V_DIR_MAX =
-    "AZq86NHeVF5HAAAABmlYXABaF8D_7gEjRWeJq83vASNFAAAD6MHCw8TFxsfIycrLzAHqnwKYRCJyvDYcS6mTb9-X5WsT-7GZ"
-    "b_JbUFpwAZLY4wetwtsPtfDu6CZhVYs6xDb2PtDL_NiQa3Tirj_7z6N7VEdgm1nIikusqF1IWpupy5sCj-GTyPTBm8kFTsfo"
-    "w3F5-UwsLvOnocPuc2Tu7qm91O7d5Vp7vJNVPRNDYjhFpk7oQonJK_1Y18gFyw45FYpD1rnJSiqCClUeHpq8Sx5sT-7149ma"
-    "BMiZO5nTjgsGNn4xuHpK5chtlMBBZdnWJZnI75pVdrd2FyqrEh4b7tRPoDOetB1X7QjurSdJa0zpgfVmShg446ooSWCdWMce"
-    "YxaO92PsAUtUHIAyIec1ak6vfmuLzxGK0_bpPp3359BnaFSg88slz4rF_7S98UNJE3zfA1bX8qDsjF4zbRFBDZZ63XtEjWIV"
-    "cUjAnBrdmNR5I_Z3QbWTBy_cXJuan1xBzohT_NosBoz97iMCWyKNjOoFVn8ZW6kfb-Mn3jJJ43hkmpEGfYVk86JWyBU0_MvT"
-    "W8cHjtfkFiEeTrRsKddbKvTc0Tm4M2GD7kXw29WvdDR18pB49eHd4TeJpQhk9BL_0bjKFi5GGJsOG8UikReFNRVvIIqKFFEf"
-    "yHfDmF--xTcJP0jGD0w4HQdJcp4iHw_bhmcNgwhkhdAhK7KS9AzUoOZbRKmRE0oxVrYkfq3rVUjH2n34JTTOMvY22lYBLEdb"
-    "FGYeBoJg-jX6sqvvxO2vrG0yLyx-mOudbzoslYw";
+    "AZq86NHeVF5HAAAABmlYXABaF8D_7gEjRWeJq83vASNFAAAD6MHCw8TFxsfIycrLzALynwKYRCJyvDYcS6mTb9-XiSpBvPTK"
+    "O_IOAx8iAYLYu1_1moNX7ai2sH45DdNinF_HD-H6zemhS1TCjx76zqJ6VUZhmljJi0qtqVxJW5qoyqsyv9Gj-MTxuugkbtTa"
+    "Et-oV52C7U9kHAFwkvoPcEgjNXA8e7vlXQ20o_Ldg6ZGpU3rQYrKKP5b1Po3-TwLJ7hx95joagqACFccHJi-SS9dft_E0uir"
+    "J-u6GbvQ4UlXcjhh73kctbkLoOZ1CbW6XeGwluMJKusqS3b3TkId6NJJpjWYshtR6w7oqyFPbUrvh_NgTC8P1J0ffleqetQN"
+    "cQS4wVXaJG5xOKQ3SKNiKA75L27bmVHd1uDsY8Cquo06NTrOnaVLoeSrh8ye02FMFnnaBlPS96XpiVs2aBRECJN_2H5BiGcQ"
+    "dE3FmSjvqtd6IPV0VqKEBi78EfvP3x4VnY8BqJh5AZ_6sXxdBH3S07VaCSBGBPZAMLwk3R5d92xwjoViGeEAl8YyrAAh6d7G"
+    "TqJi67KBc0R7WJNLDvB8faOLk3v6cCKQkRexj4OfQ1dDwrZJluDJrXvF6TRYyC7D7YT2W2MLVdYee6VC8XflVXV8M5mZB0J8"
+    "qxSg-zzdpiUbLVrUHS5af1YYI89zh_wFZ4giPivltczujIeTjh-AvvPevXjJKWYLHv46Yvfo2tBcJj2LJ8Kt6v_USLfBqmId"
+    "O1PKZ4Sa9iCn6YuFRuAshP7LUdmoDI_AAQX8eXsWeYLH75MgFHvpYNdp4G5wUSzMkudsEjmXVzI0lAdER9xniO_Cs2_-HDc2"
+    "KFKWSCrP_n4SeZ4R3h-BXm84fOwWd0zX8jNSoVpi6qjRxZG5Ct-Ni_wSBmWyPFsEa98izt6UiQQZ9Oo0MLZxYGW9ixo5Jiea"
+    "Jbj8Gh3ujilf_SWZx9W7MrI9gV33MK_TTD70mQOUyXtFWqrt9qcFB0G-CEKNoaG_lXNi7UVY8mClRkwONeOiX15I0ZAg-_xF"
+    "4jSWLtmzbEtKA4wPMkHcAWHpMr2UJpIRbG6R-EmUdzLCmCpNXemHJ7mjZ4bWOIkFQ4NEUuvm1iwoJeNxsCHjfejt4aQDBEZC"
+    "KDTBEfs";
 static const char *V_DIR_MAX_PLAIN =
-    "081010101010101010000000010320202020202020202020202020202020202020202020202020202020202020201111"
-    "111111111111000000010121212121212121212121212121212121212121212121212121212121212121211212121212"
-    "121212000000010122222222222222222222222222222222222222222222222222222222222222221313131313131313"
-    "000000010123232323232323232323232323232323232323232323232323232323232323231414141414141414000000"
-    "010124242424242424242424242424242424242424242424242424242424242424241515151515151515000000010125"
-    "252525252525252525252525252525252525252525252525252525252525251616161616161616000000010126262626"
-    "262626262626262626262626262626262626262626262626262626261717171717171717000000010127272727272727"
-    "272727272727272727272727272727272727272727272727270830303030303040404040404040403131313131314141"
-    "414141414141323232323232424242424242424233333333333343434343434343433434343434344444444444444444"
-    "353535353535454545454545454536363636363646464646464646463737373737374747474747474747";
+    "0810101010101010100000000103204c6172676573742075736572203020787878787878787878787878787878787820"
+    "202020202020202020202020202020202020202020202020202020202020201111111111111111000000010120c3bcc3"
+    "bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bcc3bc21212121212121212121212121212121212121"
+    "2121212121212121212121212112121212121212120000000101204c6172676573742075736572203220787878787878"
+    "787878787878787878787822222222222222222222222222222222222222222222222222222222222222221313131313"
+    "1313130000000101204c6172676573742075736572203320787878787878787878787878787878787823232323232323"
+    "2323232323232323232323232323232323232323232323232314141414141414140000000101204c6172676573742075"
+    "736572203420787878787878787878787878787878787824242424242424242424242424242424242424242424242424"
+    "2424242424242415151515151515150000000101204c6172676573742075736572203520787878787878787878787878"
+    "787878787825252525252525252525252525252525252525252525252525252525252525251616161616161616000000"
+    "0101204c6172676573742075736572203620787878787878787878787878787878787826262626262626262626262626"
+    "2626262626262626262626262626262626262617171717171717170000000101204c6172676573742075736572203720"
+    "787878787878787878787878787878787827272727272727272727272727272727272727272727272727272727272727"
+    "270830303030303040404040404040403131313131314141414141414141323232323232424242424242424233333333"
+    "333343434343434343433434343434344444444444444444353535353535454545454545454536363636363646464646"
+    "464646463737373737374747474747474747";
 static const char *V_PLAIN_BAD_0 =
     "0000";
 static const char *V_PLAIN_BAD_1 =
-    "090101010101010101000000010100000000000000000000000000000000000000000000000000000000000000000202"
-    "020202020202000000010100000000000000000000000000000000000000000000000000000000000000000303030303"
-    "030303000000010100000000000000000000000000000000000000000000000000000000000000000404040404040404"
-    "000000010100000000000000000000000000000000000000000000000000000000000000000505050505050505000000"
-    "010100000000000000000000000000000000000000000000000000000000000000000606060606060606000000010100"
-    "000000000000000000000000000000000000000000000000000000000000000707070707070707000000010100000000"
-    "000000000000000000000000000000000000000000000000000000000808080808080808000000010100000000000000"
-    "000000000000000000000000000000000000000000000000000909090909090909000000010100000000000000000000"
-    "0000000000000000000000000000000000000000000000";
+    "090101010101010101000000010101750000000000000000000000000000000000000000000000000000000000000000"
+    "020202020202020200000001010175000000000000000000000000000000000000000000000000000000000000000003"
+    "030303030303030000000101017500000000000000000000000000000000000000000000000000000000000000000404"
+    "040404040404000000010101750000000000000000000000000000000000000000000000000000000000000000050505"
+    "050505050500000001010175000000000000000000000000000000000000000000000000000000000000000006060606"
+    "060606060000000101017500000000000000000000000000000000000000000000000000000000000000000707070707"
+    "070707000000010101750000000000000000000000000000000000000000000000000000000000000000080808080808"
+    "080800000001010175000000000000000000000000000000000000000000000000000000000000000009090909090909"
+    "0900000001010175000000000000000000000000000000000000000000000000000000000000000000";
 static const char *V_PLAIN_BAD_2 =
-    "02a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32a1a1"
-    "a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f3200";
+    "02a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f32a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40"
+    "d6edeff29e9dd1ae147917b0190c5184c8ee761f3200";
 static const char *V_PLAIN_BAD_3 =
-    "01a1a1a1a1a1a1a1a10000000102ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f3200";
+    "01a1a1a1a1a1a1a1a100000001020c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f3200";
 static const char *V_PLAIN_BAD_4 =
-    "03a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32b2b2"
-    "b2b2b2b2b2b20000000401dc6136d9d542e3ed91a71c94b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3"
-    "c3c3c30000000201e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e6"
-    "80404407320fdb00";
+    "03a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f32b2b2b2b2b2b2b2b200000004010b5573657220287465737429dc6136d9d542e3ed91a71c94"
+    "b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3c3c3c30000000201125365636f6e642075736572202874"
+    "65737429e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e680404407"
+    "320fdb00";
 static const char *V_PLAIN_BAD_5 =
-    "03a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32b2b2"
-    "b2b2";
+    "03a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0";
 static const char *V_PLAIN_BAD_6 =
-    "03a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32b2b2"
-    "b2b2b2b2b2b20000000401dc6136d9d542e3ed91a71c94b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3"
-    "c3c3c30000000201e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c0900000000000000"
+    "03a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f32b2b2b2b2b2b2b2b200000004010b5573657220287465737429dc6136d9d542e3ed91a71c94"
+    "b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3c3c3c30000000201125365636f6e642075736572202874"
+    "65737429e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c090000000000000000000000"
     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "0000000000000000000000000000000000000000000000";
+    "00000000000000000000000000000000000000";
+static const char *V_PLAIN_BAD_7 =
+    "01a1a1a1a1a1a1a1a1000000010300ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f3200";
+static const char *V_PLAIN_BAD_8 =
+    "01a1a1a1a1a1a1a1a1000000010321787878787878787878787878787878787878787878787878787878787878787878"
+    "ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f3200";
+static const char *V_PLAIN_BAD_9 =
+    "01a1a1a1a1a1a1a1a1000000010302c328ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f"
+    "3200";
+static const char *V_PLAIN_BAD_10 =
+    "01a1a1a1a1a1a1a1a1000000010303610a62ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee76"
+    "1f3200";
 static const char *V_CERT =
     "AZq86NHeVF5HoLHC0-T1BKsgGnIN7aa8Joiu2G5lC8x9_wZ5K1YJXDGw8tfsuHFI7NuFMgtQi1TGjZN2QD7zzmaqPXw5zmjz"
     "6OemxXl2_OZpVbkAP5wagooHmea20BfHOut2ajGQmOhtlQgudtMW2jcfQjIUSK9H1-aTOkuB8kp3Co0_65PAoYWAT9M63OGQ"
@@ -350,6 +384,58 @@ static const time_case_t V_TIME[] = {
         { 'V', 1767484811u, 10, false, 0, 1u, 0 },
         { 'V', 1767484800u, 0, false, 0, 0u, 0 } } },
 };
+
+static const char *V_SL_BOX =
+    "Ojs8PT4_QEFCQ0RFEJC9DANOG95Y2DGy9VmA2A3S37lCoP7u06U22DIvcp4OeOSfqYUhILB_uHJyCVYe8p294q8XiYwS8JCG"
+    "2cngzfNImneQS1lkUrjahmiWMtiZvyzcu-tvnmRO0ocfuB9DBGyT";
+static const char *V_SL_PT =
+    "044aa4184c98d8a43fd289f6631551441174b031cb6e079d2a2c28a03cddbcbc8f50203e94666504ec89b99c444bdbda"
+    "52a8b5cd20271bf3d4c5d27010fd1ee00c7465737420757365722070617373776f7264";
+static const char *V_SL_PT_ADMIN =
+    "044aa4184c98d8a43fd289f6631551441174b031cb6e079d2a2c28a03cddbcbc8f50203e94666504ec89b99c444bdbda"
+    "52a8b5cd20271bf3d4c5d27010fd1ee00c746573742061646d696e2070617373776f7264";
+static const char *V_SL_Z1 =
+    "2d5dbd85e3885724ec91096a417aaca9c99e3db55a6c1f1684316cb85e2758ce";
+static const char *V_SL_Z2 =
+    "0cf5f0e0f498aeb484bd5e67a75aad1061891d51f35ade7dc830d3d2afe95bbc";
+static const char *V_SL_Z3 =
+    "75a5dcd19fdef1c218755fc648ccdbd12a3441ab33e43ea36a155384fe59dae4";
+static const char *V_SL_IKM =
+    "2d5dbd85e3885724ec91096a417aaca9c99e3db55a6c1f1684316cb85e2758ce0cf5f0e0f498aeb484bd5e67a75aad10"
+    "61891d51f35ade7dc830d3d2afe95bbc75a5dcd19fdef1c218755fc648ccdbd12a3441ab33e43ea36a155384fe59dae4";
+static const char *V_SL_NP =
+    "101112131415161718191a1b1c1d1e1f";
+static const char *V_SL_ND =
+    "2f2e2d2c2b2a29282726252423222120";
+static const char *V_SL_BOX_SHA =
+    "4fe47bbe26f121616af8358a004ec975ff75318e3d6d6d715f7e1eb275cf870d";
+static const char *V_SL_SALT =
+    "101112131415161718191a1b1c1d1e1f2f2e2d2c2b2a292827262524232221204fe47bbe26f121616af8358a004ec975"
+    "ff75318e3d6d6d715f7e1eb275cf870d";
+static const char *V_GRANT_PKH =
+    "0bc1457b02411dfa93141af4266a027c";
+static const char *V_GRANT_PKH_OTHER =
+    "edd83a4353a81849455d5eea4f0c9299";
+static const char *V_GRANT_BLOB =
+    "01020bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad80edd83a4353a81849455d5eea4f0c"
+    "9299a1a1a1a1a1a1a1a10000000169585c00";
+static const char *V_GRANT_EMPTY =
+    "0100";
+static const char *V_GRANT_BAD_0 =
+    "02010bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad80";
+static const char *V_GRANT_BAD_1 =
+    "01090bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a"
+    "027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959"
+    "ad800bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a"
+    "027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959"
+    "ad800bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a"
+    "027cb2b2b2b2b2b2b2b2000000046959ad800bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959"
+    "ad80";
+static const char *V_GRANT_BAD_2 =
+    "01010bc1457b02411dfa93141af4266a027cb2b2";
+static const char *V_GRANT_BAD_3 =
+    "01010bc1457b02411dfa93141af4266a027cb2b2b2b2b2b2b2b2000000046959ad8000";
+static const uint32_t V_GRANT_USED = 1767484800u;
 
 static const uint32_t V_DIR_SEQ = 5;
 static const uint32_t V_DIR_ISSUED = 1767398400u;
@@ -536,6 +622,8 @@ TEST_CASE("um directory: header, signed bytes, plaintext and round trip against 
     TEST_ASSERT_EQUAL_UINT8(1, p.n_gws);
     expect_hex(V_USER0_ID, p.users[0].id, UM_ID_LEN);
     TEST_ASSERT_EQUAL_UINT8(UM_ROLE_ADMIN, p.users[0].role);
+    TEST_ASSERT_EQUAL_STRING("Admin (test)", p.users[0].name);
+    TEST_ASSERT_EQUAL_STRING("Second user (test)", p.users[2].name);
     TEST_ASSERT_EQUAL_UINT32(4, p.users[1].gen);
     expect_hex(V_USER2_VER, p.users[2].verifier, UM_VERIFIER_LEN);
     expect_hex(V_GW_ID, p.gws[0].gw_id, UM_GW_ID_LEN);
@@ -559,12 +647,13 @@ TEST_CASE("um directory: header, signed bytes, plaintext and round trip against 
     TEST_ASSERT_FALSE(um_dir_has_gw(&p, gw, pkh));
 }
 
-TEST_CASE("um directory: largest (605 bytes), tampered, lower seq, wrong kid and bad headers", "[um]")
+TEST_CASE("um directory: largest (869 bytes, 8 users with 32-byte names), tampered, lower seq, wrong kid and bad headers", "[um]")
 {
     static uint8_t raw[UM_DIR_MAX + 8];
     size_t len = b64_to(V_DIR_MAX, raw, sizeof(raw));
     TEST_ASSERT_EQUAL_size_t(UM_DIR_MAX, len);
-    TEST_ASSERT_EQUAL_size_t(605, UM_DIR_MAX);
+    TEST_ASSERT_EQUAL_size_t(869, UM_DIR_MAX);
+    TEST_ASSERT_EQUAL_size_t(738, UM_DIR_PLAIN_MAX);
     um_dir_hdr_t h;
     um_dir_view_t v;
     TEST_ASSERT_TRUE(um_dir_parse(raw, len, &h, &v));
@@ -574,6 +663,14 @@ TEST_CASE("um directory: largest (605 bytes), tampered, lower seq, wrong kid and
     TEST_ASSERT_TRUE(um_dir_plain_parse(p, UM_DIR_PLAIN_MAX, &plain));
     TEST_ASSERT_EQUAL_UINT8(8, plain.n_users);
     TEST_ASSERT_EQUAL_UINT8(8, plain.n_gws);
+    for (size_t i = 0; i < 8; i++) {
+        TEST_ASSERT_EQUAL_size_t(UM_NAME_MAX, strlen(plain.users[i].name));
+    }
+    TEST_ASSERT_EQUAL_STRING("\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc"
+                             "\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc\xc3\xbc", plain.users[1].name);
+    uint8_t again[UM_DIR_PLAIN_MAX];
+    TEST_ASSERT_EQUAL_size_t(UM_DIR_PLAIN_MAX, um_dir_plain_encode(&plain, again, sizeof(again)));
+    TEST_ASSERT_EQUAL_MEMORY(p, again, UM_DIR_PLAIN_MAX);
     TEST_ASSERT_FALSE(um_dir_parse(raw, len + 1, &h, &v)); /* above UM_DIR_MAX */
 
     len = b64_to(V_DIR_TAMPERED, raw, sizeof(raw));
@@ -621,10 +718,10 @@ TEST_CASE("um directory: largest (605 bytes), tampered, lower seq, wrong kid and
     TEST_ASSERT_FALSE(um_dir_parse(NULL, len, &h, &v));
 }
 
-TEST_CASE("um directory plaintext: the rules (users 1..8, roles, no id twice, gateways 0..8, nothing after)", "[um]")
+TEST_CASE("um directory plaintext: the rules (users 1..8, roles, names, no id twice, gateways 0..8, nothing after)", "[um]")
 {
-    const char *bad[] = { V_PLAIN_BAD_0, V_PLAIN_BAD_1, V_PLAIN_BAD_2, V_PLAIN_BAD_3,
-                          V_PLAIN_BAD_4, V_PLAIN_BAD_5, V_PLAIN_BAD_6 };
+    const char *bad[] = { V_PLAIN_BAD_0, V_PLAIN_BAD_1, V_PLAIN_BAD_2, V_PLAIN_BAD_3, V_PLAIN_BAD_4, V_PLAIN_BAD_5,
+                          V_PLAIN_BAD_6, V_PLAIN_BAD_7, V_PLAIN_BAD_8, V_PLAIN_BAD_9, V_PLAIN_BAD_10 };
     static uint8_t p[1024];
     um_dir_plain_t out;
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -642,6 +739,28 @@ TEST_CASE("um directory plaintext: the rules (users 1..8, roles, no id twice, ga
     good = vector_plain();
     good.n_users = 0;
     TEST_ASSERT_EQUAL_size_t(0, um_dir_plain_encode(&good, enc, sizeof(enc)));
+    good = vector_plain();
+    good.users[0].name[0] = '\0'; /* empty name */
+    TEST_ASSERT_EQUAL_size_t(0, um_dir_plain_encode(&good, enc, sizeof(enc)));
+    good = vector_plain();
+    good.users[0].name[1] = '\n'; /* a control character */
+    TEST_ASSERT_EQUAL_size_t(0, um_dir_plain_encode(&good, enc, sizeof(enc)));
+    good = vector_plain();
+    memset(good.users[0].name, 'x', sizeof(good.users[0].name)); /* no NUL within 33 bytes: too long */
+    TEST_ASSERT_EQUAL_size_t(0, um_dir_plain_encode(&good, enc, sizeof(enc)));
+
+    /* names: 1..32 bytes of well-formed UTF-8, no control characters */
+    TEST_ASSERT_TRUE(um_name_valid((const uint8_t *)"a", 1));
+    TEST_ASSERT_TRUE(um_name_valid((const uint8_t *)"\xc3\xbc", 2));
+    TEST_ASSERT_TRUE(um_name_valid((const uint8_t *)"\xf0\x9f\x98\x80", 4));
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"", 0));
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"\xc3", 1));         /* cut */
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"\xc0\xaf", 2));     /* overlong */
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"\xed\xa0\x80", 3)); /* surrogate */
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"a\x7f", 2));
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"\xc2\x85", 2));     /* C1 */
+    TEST_ASSERT_TRUE(um_name_valid((const uint8_t *)"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 32));
+    TEST_ASSERT_FALSE(um_name_valid((const uint8_t *)"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 33));
 }
 
 /* ---------------------------------------------------------------- certificate, k_dir_box */
@@ -1056,4 +1175,306 @@ TEST_CASE("um_ct_equal: equal, one bit apart at either end, zero length", "[um]"
     TEST_ASSERT_EQUAL_INT(1, um_dir_match_verifier(&p, a));
     TEST_ASSERT_EQUAL_INT(-1, um_dir_match_verifier(&p, b));
     TEST_ASSERT_EQUAL_INT(-1, um_dir_match_verifier(NULL, a));
+}
+
+/* ---------------------------------------------------------------- session.login */
+
+TEST_CASE("um login: box split, plaintext rules and the key inputs against the vector", "[um]")
+{
+    uint8_t raw[UM_LOGIN_BOX_MAX + 8];
+    const size_t n = b64_to(V_SL_BOX, raw, sizeof(raw));
+    const uint8_t *iv = NULL;
+    const uint8_t *ct = NULL;
+    size_t ct_len = 0;
+    TEST_ASSERT_TRUE(um_login_box_split(raw, n, &iv, &ct, &ct_len));
+    TEST_ASSERT_EQUAL_PTR(raw, iv);
+    TEST_ASSERT_EQUAL_PTR(raw + UM_IV_LEN, ct);
+    TEST_ASSERT_EQUAL_size_t(n - UM_IV_LEN, ct_len);
+    TEST_ASSERT_FALSE(um_login_box_split(raw, UM_LOGIN_BOX_MIN - 1, &iv, &ct, &ct_len));
+    TEST_ASSERT_NULL(iv);
+    TEST_ASSERT_FALSE(um_login_box_split(raw, UM_LOGIN_BOX_MAX + 1, &iv, &ct, &ct_len));
+    TEST_ASSERT_TRUE(um_login_box_split(raw, UM_LOGIN_BOX_MAX, &iv, &ct, &ct_len));
+    TEST_ASSERT_EQUAL_INT(94, UM_LOGIN_BOX_MIN);
+    TEST_ASSERT_EQUAL_INT(221, UM_LOGIN_BOX_MAX);
+
+    /* the plaintext: pk_phone | password */
+    uint8_t pt[UM_LOGIN_PT_MAX + 8];
+    const size_t pn = hex_to(V_SL_PT, pt, sizeof(pt));
+    uint8_t pk[UM_PK_LEN];
+    const uint8_t *pw = NULL;
+    size_t pw_len = 0;
+    TEST_ASSERT_TRUE(um_login_pt_parse(pt, pn, pk, &pw, &pw_len));
+    expect_hex(V_PK_PHONE, pk, UM_PK_LEN);
+    TEST_ASSERT_EQUAL_size_t(strlen("test user password"), pw_len);
+    TEST_ASSERT_EQUAL_MEMORY("test user password", pw, pw_len);
+    uint8_t again[UM_LOGIN_PT_MAX];
+    TEST_ASSERT_EQUAL_size_t(pn, um_login_pt_encode(pk, pw, pw_len, again, sizeof(again)));
+    TEST_ASSERT_EQUAL_MEMORY(pt, again, pn);
+    TEST_ASSERT_EQUAL_size_t(0, um_login_pt_encode(pk, pw, pw_len, again, pn - 1));
+    const size_t an = hex_to(V_SL_PT_ADMIN, again, sizeof(again));
+    TEST_ASSERT_TRUE(um_login_pt_parse(again, an, pk, &pw, &pw_len));
+    TEST_ASSERT_EQUAL_MEMORY("test admin password", pw, pw_len);
+    /* no password, a NUL in it, too long, a compressed key */
+    TEST_ASSERT_FALSE(um_login_pt_parse(pt, UM_PK_LEN, pk, &pw, &pw_len));
+    TEST_ASSERT_NULL(pw);
+    uint8_t bad[UM_LOGIN_PT_MAX + 2];
+    memcpy(bad, pt, pn);
+    bad[UM_PK_LEN + 2] = 0;
+    TEST_ASSERT_FALSE(um_login_pt_parse(bad, pn, pk, &pw, &pw_len));
+    memset(bad + UM_PK_LEN, 'a', UM_PW_MAX + 1);
+    TEST_ASSERT_TRUE(um_login_pt_parse(bad, UM_LOGIN_PT_MAX, pk, &pw, &pw_len));
+    TEST_ASSERT_FALSE(um_login_pt_parse(bad, UM_LOGIN_PT_MAX + 1, pk, &pw, &pw_len));
+    bad[0] = 0x02;
+    TEST_ASSERT_FALSE(um_login_pt_parse(bad, pn, pk, &pw, &pw_len));
+    TEST_ASSERT_EQUAL_size_t(0, um_login_pt_encode(pk, (const uint8_t *)"", 0, again, sizeof(again)));
+    TEST_ASSERT_EQUAL_size_t(0, um_login_pt_encode(pk, (const uint8_t *)"a\0b", 3, again, sizeof(again)));
+
+    /* key inputs: IKM ECDH(e_d, pk_phone) || ECDH(e_d, pk_e) || ECDH(S_d, pk_e), salt n_p || n_d || SHA-256(box) */
+    uint8_t z1[UM_KEY_LEN], z2[UM_KEY_LEN], z3[UM_KEY_LEN], ikm[UM_LOGIN_IKM_LEN];
+    hex_to(V_SL_Z1, z1, sizeof(z1));
+    hex_to(V_SL_Z2, z2, sizeof(z2));
+    hex_to(V_SL_Z3, z3, sizeof(z3));
+    um_login_ikm(z1, z2, z3, ikm);
+    expect_hex(V_SL_IKM, ikm, sizeof(ikm));
+    uint8_t np[UM_NONCE_LEN], nd[UM_NONCE_LEN], bh[UM_HASH_LEN], salt[UM_LOGIN_SALT_LEN];
+    hex_to(V_SL_NP, np, sizeof(np));
+    hex_to(V_SL_ND, nd, sizeof(nd));
+    hex_to(V_SL_BOX_SHA, bh, sizeof(bh));
+    um_login_salt(np, nd, bh, salt);
+    expect_hex(V_SL_SALT, salt, sizeof(salt));
+    TEST_ASSERT_EQUAL_STRING("athena-light-login-v1", UM_L_LOGIN);
+    TEST_ASSERT_EQUAL_STRING("session.login", UM_L_LOGIN_AAD);
+}
+
+/* ---------------------------------------------------------------- grants */
+
+static void grant_of(const char *pkh, const char *user, uint32_t gen, uint32_t used, um_grant_t *g)
+{
+    memset(g, 0, sizeof(*g));
+    TEST_ASSERT_EQUAL_size_t(UM_GRANT_PKH_LEN, hex_to(pkh, g->pkh, sizeof(g->pkh)));
+    id_of(user, g->user);
+    g->gen = gen;
+    g->used = used;
+}
+
+TEST_CASE("um grants: the vector blob both ways; bad blobs are refused", "[um]")
+{
+    uint8_t blob[UM_GRANTS_BLOB_MAX + 8];
+    size_t n = hex_to(V_GRANT_BLOB, blob, sizeof(blob));
+    um_grants_t t;
+    TEST_ASSERT_TRUE(um_grants_decode(&t, blob, n));
+    TEST_ASSERT_EQUAL_UINT8(2, t.n);
+    um_grant_t want;
+    grant_of(V_GRANT_PKH, V_USER1_ID, 4, V_GRANT_USED, &want);
+    TEST_ASSERT_EQUAL_MEMORY(&want, &t.g[0], sizeof(want));
+    grant_of(V_GRANT_PKH_OTHER, V_USER0_ID, 1, V_GRANT_USED - 86400u, &want);
+    TEST_ASSERT_EQUAL_MEMORY(&want, &t.g[1], sizeof(want));
+    uint8_t out[UM_GRANTS_BLOB_MAX];
+    TEST_ASSERT_EQUAL_size_t(n, um_grants_encode(&t, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_MEMORY(blob, out, n);
+    TEST_ASSERT_EQUAL_size_t(0, um_grants_encode(&t, out, n - 1));
+
+    um_grants_t e;
+    um_grants_init(&e);
+    TEST_ASSERT_EQUAL_size_t(2, um_grants_encode(&e, out, sizeof(out)));
+    expect_hex(V_GRANT_EMPTY, out, 2);
+    n = hex_to(V_GRANT_EMPTY, blob, sizeof(blob));
+    TEST_ASSERT_TRUE(um_grants_decode(&e, blob, n));
+    TEST_ASSERT_EQUAL_UINT8(0, e.n);
+    TEST_ASSERT_EQUAL_INT(258, UM_GRANTS_BLOB_MAX);
+
+    const char *bad[] = { V_GRANT_BAD_0, V_GRANT_BAD_1, V_GRANT_BAD_2, V_GRANT_BAD_3 };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        uint8_t b[400];
+        const size_t bn = hex_to(bad[i], b, sizeof(b));
+        TEST_ASSERT_FALSE(um_grants_decode(&t, b, bn));
+        TEST_ASSERT_EQUAL_UINT8(0, t.n);
+    }
+    TEST_ASSERT_FALSE(um_grants_decode(&t, NULL, 0));
+}
+
+TEST_CASE("um grants: one per phone; new or changed is written, used at most once per 24 h; full replaces the oldest",
+          "[um]")
+{
+    um_grants_t t;
+    um_grants_init(&t);
+    um_grant_t a;
+    grant_of(V_GRANT_PKH, V_USER1_ID, 4, 0, &a);
+    const uint32_t now = V_GRANT_USED;
+    TEST_ASSERT_TRUE(um_grant_note(&t, a.pkh, a.user, 4, now));
+    TEST_ASSERT_EQUAL_UINT8(1, t.n);
+    TEST_ASSERT_EQUAL_INT(0, um_grant_find(&t, a.pkh));
+    TEST_ASSERT_FALSE(um_grant_note(&t, a.pkh, a.user, 4, now + 100));
+    TEST_ASSERT_FALSE(um_grant_note(&t, a.pkh, a.user, 4, now + UM_GRANT_USED_STEP_S - 1));
+    TEST_ASSERT_EQUAL_UINT32(now, t.g[0].used);
+    TEST_ASSERT_TRUE(um_grant_note(&t, a.pkh, a.user, 4, now + UM_GRANT_USED_STEP_S));
+    TEST_ASSERT_EQUAL_UINT32(now + UM_GRANT_USED_STEP_S, t.g[0].used);
+    TEST_ASSERT_FALSE_MESSAGE(um_grant_note(&t, a.pkh, a.user, 4, now), "a clock behind never moves used back");
+    /* the gen moved (a password change, then a session.login): written at once */
+    TEST_ASSERT_TRUE(um_grant_note(&t, a.pkh, a.user, 5, now + UM_GRANT_USED_STEP_S + 1));
+    TEST_ASSERT_EQUAL_UINT32(5, t.g[0].gen);
+    /* the same phone as another user: still one grant */
+    uint8_t other_user[UM_ID_LEN];
+    id_of(V_USER2_ID, other_user);
+    TEST_ASSERT_TRUE(um_grant_note(&t, a.pkh, other_user, 2, now + UM_GRANT_USED_STEP_S + 2));
+    TEST_ASSERT_EQUAL_UINT8(1, t.n);
+    TEST_ASSERT_EQUAL_MEMORY(other_user, t.g[0].user, UM_ID_LEN);
+
+    /* 8 phones, then a 9th replaces the one used longest ago */
+    um_grants_init(&t);
+    for (uint8_t i = 0; i < UM_GRANTS_MAX; i++) {
+        uint8_t pkh[UM_GRANT_PKH_LEN];
+        memset(pkh, 0x10 + i, sizeof(pkh));
+        TEST_ASSERT_TRUE(um_grant_note(&t, pkh, a.user, 4, now + (i == 3 ? 0u : 1000u + i)));
+    }
+    TEST_ASSERT_EQUAL_UINT8(UM_GRANTS_MAX, t.n);
+    uint8_t ninth[UM_GRANT_PKH_LEN];
+    memset(ninth, 0x7f, sizeof(ninth));
+    TEST_ASSERT_TRUE(um_grant_note(&t, ninth, a.user, 4, now + 5000));
+    TEST_ASSERT_EQUAL_UINT8(UM_GRANTS_MAX, t.n);
+    TEST_ASSERT_EQUAL_INT(3, um_grant_find(&t, ninth));
+    uint8_t gone[UM_GRANT_PKH_LEN];
+    memset(gone, 0x13, sizeof(gone));
+    TEST_ASSERT_EQUAL_INT(-1, um_grant_find(&t, gone));
+    TEST_ASSERT_FALSE(um_grant_note(NULL, ninth, a.user, 4, now));
+}
+
+TEST_CASE("um grants: a newer directory drops grants of removed users and of a changed gen", "[um]")
+{
+    um_dir_plain_t dir = vector_plain(); /* a1.. gen 1, b2.. gen 4, c3.. gen 2 */
+    um_grants_t t;
+    um_grants_init(&t);
+    um_grant_t g;
+    grant_of(V_GRANT_PKH, V_USER1_ID, 4, V_GRANT_USED, &g);
+    t.g[t.n++] = g;
+    grant_of(V_GRANT_PKH_OTHER, V_USER0_ID, 1, V_GRANT_USED, &g);
+    t.g[t.n++] = g;
+    grant_of(V_GRANT_PKH_OTHER, V_USER2_ID, 1, V_GRANT_USED, &g); /* c3.. is at gen 2 now */
+    memset(g.pkh, 0x55, sizeof(g.pkh));
+    t.g[t.n++] = g;
+    TEST_ASSERT_EQUAL_size_t(1, um_grants_prune(&t, &dir));
+    TEST_ASSERT_EQUAL_UINT8(2, t.n);
+    TEST_ASSERT_EQUAL_size_t(0, um_grants_prune(&t, &dir));
+    /* b2.. removed: its grant goes */
+    uint8_t b2[UM_ID_LEN];
+    id_of(V_USER1_ID, b2);
+    const int i = um_dir_find_user(&dir, b2);
+    dir.users[i] = dir.users[dir.n_users - 1];
+    dir.n_users--;
+    TEST_ASSERT_EQUAL_size_t(1, um_grants_prune(&t, &dir));
+    TEST_ASSERT_EQUAL_UINT8(1, t.n);
+    uint8_t a1[UM_ID_LEN];
+    id_of(V_USER0_ID, a1);
+    TEST_ASSERT_EQUAL_MEMORY(a1, t.g[0].user, UM_ID_LEN);
+    /* the admin's gen rises (a role change): its grant goes too */
+    dir.users[um_dir_find_user(&dir, a1)].gen = 2;
+    TEST_ASSERT_EQUAL_size_t(1, um_grants_prune(&t, &dir));
+    TEST_ASSERT_EQUAL_UINT8(0, t.n);
+}
+
+typedef struct {
+    const char *name;
+    const char *token;
+    uint32_t now;
+    const char *pkh;  /* NULL: no grant */
+    const char *user;
+    uint32_t gen;
+    um_tok_check_t expect;
+    bool by_grant;
+} grant_case_t;
+
+TEST_CASE("um token admission: the vector's grant cases (expired or gen behind opens only with a matching grant)", "[um]")
+{
+    const grant_case_t cases[] = {
+        { "valid token, no grant", V_TOKEN, V_TOKEN_EXP - 1, NULL, NULL, 0, UM_TOK_OK, false },
+        { "expired, grant matches", V_TOKEN, V_TOKEN_EXP, V_GRANT_PKH, V_USER1_ID, 4, UM_TOK_OK, true },
+        { "expired long ago, grant matches", V_TOKEN, V_TOKEN_EXP + 400u * 86400u, V_GRANT_PKH, V_USER1_ID, 4, UM_TOK_OK, true },
+        { "expired, no grant", V_TOKEN, V_TOKEN_EXP, NULL, NULL, 0, UM_TOK_EXPIRED, false },
+        { "expired, grant of another phone", V_TOKEN, V_TOKEN_EXP, V_GRANT_PKH_OTHER, V_USER1_ID, 4, UM_TOK_EXPIRED, false },
+        { "expired, grant of another user", V_TOKEN, V_TOKEN_EXP, V_GRANT_PKH, V_USER2_ID, 2, UM_TOK_EXPIRED, false },
+        { "expired, grant with an old gen", V_TOKEN, V_TOKEN_EXP, V_GRANT_PKH, V_USER1_ID, 3, UM_TOK_EXPIRED, false },
+        { "gen behind, grant current", V_TOKEN_OLD_GEN, V_TOKEN_EXP - 1, V_GRANT_PKH, V_USER1_ID, 4, UM_TOK_OK, true },
+        { "gen behind, no grant", V_TOKEN_OLD_GEN, V_TOKEN_EXP - 1, NULL, NULL, 0, UM_TOK_OLD_GEN, false },
+        { "gen behind, grant with the old gen", V_TOKEN_OLD_GEN, V_TOKEN_EXP - 1, V_GRANT_PKH, V_USER1_ID, 3, UM_TOK_OLD_GEN, false },
+    };
+    const um_dir_plain_t dir = vector_plain();
+    uint8_t kid[UM_KID_LEN];
+    hex_to(V_KID, kid, sizeof(kid));
+    uint8_t pkh[UM_GRANT_PKH_LEN];
+    hex_to(V_GRANT_PKH, pkh, sizeof(pkh)); /* SHA-256 of the vector's pk_phone (both tokens carry it) */
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const grant_case_t *c = &cases[i];
+        um_grants_t t;
+        um_grants_init(&t);
+        if (c->pkh != NULL) {
+            grant_of(c->pkh, c->user, c->gen, V_GRANT_USED, &t.g[0]);
+            t.n = 1;
+        }
+        const um_token_t tok = token_of(c->token);
+        bool by_grant = !c->by_grant;
+        uint32_t gen = 99;
+        cmd_role_t role = CMD_ROLE_ADMIN;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(c->expect, um_token_admit(&tok, kid, &dir, c->now, &t, pkh, &by_grant, &gen, &role),
+                                      c->name);
+        TEST_ASSERT_EQUAL_MESSAGE(c->by_grant, by_grant, c->name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(c->expect == UM_TOK_OK ? 4u : 0u, gen, c->name);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(c->expect == UM_TOK_OK ? CMD_ROLE_USER : CMD_ROLE_NONE, role, c->name);
+    }
+    /* another kid never opens, a grant does not help */
+    const um_token_t wrong = token_of(V_TOKEN_WRONG_KID);
+    um_grants_t t;
+    um_grants_init(&t);
+    grant_of(V_GRANT_PKH, V_USER1_ID, 4, V_GRANT_USED, &t.g[0]);
+    t.n = 1;
+    TEST_ASSERT_EQUAL_INT(UM_TOK_WRONG_KID, um_token_admit(&wrong, kid, &dir, V_TOKEN_EXP, &t, pkh, NULL, NULL, NULL));
+    /* without grants at all: as um_token_check */
+    const um_token_t tok = token_of(V_TOKEN);
+    TEST_ASSERT_EQUAL_INT(UM_TOK_EXPIRED, um_token_admit(&tok, kid, &dir, V_TOKEN_EXP, NULL, pkh, NULL, NULL, NULL));
+    uint32_t g = 0;
+    TEST_ASSERT_EQUAL_INT(0, um_grant_match(&t, pkh, tok.user, &dir, &g));
+    TEST_ASSERT_EQUAL_UINT32(4, g);
+}
+
+TEST_CASE("um token admission: a stale grant of a removed user never opens; a grant's role is the directory's", "[um]")
+{
+    um_dir_plain_t dir = vector_plain();
+    uint8_t kid[UM_KID_LEN];
+    hex_to(V_KID, kid, sizeof(kid));
+    uint8_t pkh[UM_GRANT_PKH_LEN];
+    hex_to(V_GRANT_PKH, pkh, sizeof(pkh));
+    uint8_t user1[UM_ID_LEN];
+    id_of(V_USER1_ID, user1);
+    const int u = um_dir_find_user(&dir, user1);
+    TEST_ASSERT_TRUE(u >= 0);
+    um_grants_t t;
+    um_grants_init(&t);
+    grant_of(V_GRANT_PKH, V_USER1_ID, dir.users[u].gen, V_GRANT_USED, &t.g[0]);
+    t.n = 1;
+    const um_token_t tok = token_of(V_TOKEN);
+
+    /* the same gen, the role raised to admin: a grant session gets the directory's role, not the token's */
+    dir.users[u].role = UM_ROLE_ADMIN;
+    bool by_grant = false;
+    uint32_t gen = 0;
+    cmd_role_t role = CMD_ROLE_NONE;
+    TEST_ASSERT_EQUAL_INT(UM_TOK_OK, um_token_admit(&tok, kid, &dir, V_TOKEN_EXP, &t, pkh, &by_grant, &gen, &role));
+    TEST_ASSERT_TRUE(by_grant);
+    TEST_ASSERT_EQUAL_INT(CMD_ROLE_ADMIN, role);
+
+    /* the user removed, the grant not pruned yet: refused, nothing out */
+    um_dir_plain_t gone = dir;
+    gone.users[u] = gone.users[gone.n_users - 1];
+    gone.n_users--;
+    TEST_ASSERT_TRUE(um_dir_find_user(&gone, user1) < 0);
+    by_grant = true;
+    gen = 7;
+    role = CMD_ROLE_ADMIN;
+    TEST_ASSERT_NOT_EQUAL(UM_TOK_OK, um_token_admit(&tok, kid, &gone, V_TOKEN_EXP, &t, pkh, &by_grant, &gen, &role));
+    TEST_ASSERT_FALSE(by_grant);
+    TEST_ASSERT_EQUAL_UINT32(0, gen);
+    TEST_ASSERT_EQUAL_INT(CMD_ROLE_NONE, role);
+    TEST_ASSERT_EQUAL_INT(-1, um_grant_match(&t, pkh, user1, &gone, NULL));
+    /* and the prune drops it */
+    TEST_ASSERT_EQUAL_size_t(1, um_grants_prune(&t, &gone));
+    TEST_ASSERT_EQUAL_UINT8(0, t.n);
 }

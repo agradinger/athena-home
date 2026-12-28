@@ -64,8 +64,10 @@ Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `s
 - **LAN link on the running light** (standard library only): `python tools/lan_probe.py <host>` checks that `hello`
   has `proto` 1 and no `mtu`, that `pair.start` answers `ble_only`, that a length of 0 closes the connection, that a
   third connection is not served while 2 are open, that a link without an authenticated session closes after
-  about 10 s, that a garbage `session.token` and a garbage `um.directory` answer an error and change nothing (`hello`
-  shows the same `um` afterwards), and that a link holding only a `session.token` attempt closes after about 10 s.
+  about 10 s, that a garbage `session.token`, `session.login`, `um.directory` and `um.join` answer an error and
+  change nothing (`hello` shows the same `um` afterwards; 6 garbage login boxes in a row never answer
+  `wrong_password` or `locked`, so the failure lock does not move), and that a link holding only a refused
+  `session.token` or `session.login` closes after about 10 s.
   Exit code 0 = all passed.
 
 ## Flashing (first time only, afterwards by update)
@@ -120,10 +122,11 @@ the light and plug it in again.
 
 ## Use, name and roles
 
-- **A trusted light** (one that belongs to the user management, see "User management") has no passwords of its own:
-  the users of the user management sign in on its web page with their own password (an admin as admin, a user as
-  user). The two passwords below exist only on a light that is not trusted; the other rules here apply to both (a
-  trusted light's web login also ends when a newer directory changes or removes its user).
+- **A trusted light** (one that belongs to the user management, see "User management") has no passwords and no
+  paired phones of its own: the users of the user management sign in on its web page with their own password (an
+  admin as admin, a user as user), and in the app with their account. The role comes only from the password a user
+  signed in with. The two passwords below exist only on a light that is not trusted; the other rules here apply to
+  both (a trusted light's web login also ends when a newer directory changes or removes its user).
 - There are no user names, only two passwords (any length from 1 to 128 characters, no further rules):
   - **Admin password**: everything (name, passwords, update, Wi-Fi, reset, matrix test).
   - **User password** (optional, set by the admin): light only. Must differ from the admin password.
@@ -147,6 +150,14 @@ the light and plug it in again.
 
 The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light over Bluetooth LE, also without Wi-Fi.
 
+**A trusted light has no paired phones** (see "User management"): its phone table is deleted when it joins the user
+management (a light that was trusted before this firmware deletes it once at its first start, the log shows only
+the count), and `session.start`, `pair.start` (also through a relay), `pair.nonce`, `pair.confirm`, `pair.open`,
+`auth.elevate` and `auth.drop` answer `sign_in_required` ("Sign in in the Athena Home app"); a pairing run started
+before `um.join` ends at its next step and adds no phone. Everything below about pairing and phones applies to a
+light that is not trusted, and to a pending one (so it can be set up). In the app only a signed-in admin pairs a
+light, next to it or through a gateway.
+
 - **Pairing**: the light accepts new phones only for **5 minutes after plugging it in** (a restart or crash does not
   count), after an admin pressed **Open pairing** (app on an admin phone: Settings → "Phones"; web page: Admin area →
   "Phones") or **Forget all phones**, and after the restart of a **Reset accounts & settings**.
@@ -159,20 +170,20 @@ The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light
   cycles are a factory reset) or press **Open pairing**.
 - **Phones and roles**: at most 8 phones. The first phone becomes an **admin phone** if the light has neither an
   admin password nor an admin phone yet; every other phone is a **user phone** (light only). A user phone becomes an
-  admin phone with the admin password (app: Settings → "Become admin"; a wrong one counts toward the login block like
-  a wrong login). An admin phone gives up its admin role when the app signs out of its account (`auth.drop`, at once
+  admin phone with the admin password (`auth.elevate`, untrusted lights only; the app no longer offers it, the role
+  comes from the sign-in; a wrong one counts toward the login block like a wrong login). An admin phone gives up its admin role when the app signs out of its account (`auth.drop`, at once
   or at the next connection; the settings no longer have a **Sign out as admin** button): it is saved as a user phone
   and its very next request is a user request. Refused (`last_admin`, "Set an admin password first, so you can become
   admin again.") while no admin password is set and this is the only admin phone; the app reports that once.
-  On a trusted light every paired phone is a user phone (see "User management").
+  A trusted light has no paired phones (see above).
 - **Settings in the app**: everything works in the app, the firmware update too (the web page keeps its own upload,
   see "Update (OTA)"). An admin phone sees **Wi-Fi**
   (status, Search, Connect, Forget Wi-Fi), **Name** (name, host names and addresses; Rename), **Phones** (number of
   phones and admin phones, pairing state, Open pairing, Forget all phones), **Admin password** (set or change it,
   without the 30-minute window; web logins as admin end; not on a trusted light), **User password** (whether one is
   set; set, change or remove it; not on a trusted light), **Matrix test**, **Diagnostics** (Show diagnostics, Show log), **Firmware** (version, whether an update
-  is available, Install; see "Update (OTA)") and **Reset** (Reset accounts & settings). A user phone sees only
-  **Become admin**.
+  is available, Install; see "Update (OTA)") and **Reset** (Reset accounts & settings). A user phone sees no settings
+  group (the "Become admin" group is gone; an older app's `auth.elevate` item is skipped by the app).
   Wi-Fi changes take effect without a restart. Rename and Reset restart the light after the answer. After a rename
   the app waits, connects again and shows the new name. After Reset the app forgets the light; it restarts with the
   pairing window open: pair again, next to it or through a gateway (see "Reset"). While a new firmware is not yet confirmed (see Rollback), and while an update
@@ -216,7 +227,7 @@ reached through a gateway.
 - **Links:** at most 2 at a time; while 2 are open the light accepts no further connection (it waits unanswered).
 - **Authenticated:** a link is authenticated while it has a session whose phone sent a sealed request that passed
   the tag, counter and phone checks (`session.start` alone does not count: a phone id is no secret), or, for a token
-  session, the tag, counter and token checks (`session.token` alone does not count either). A link that is
+  or login session, the tag, counter and user checks (`session.token` and `session.login` alone do not count either). A link that is
   not authenticated for 10 s is closed: 10 s after it was accepted, or 10 s after its session ended (e.g. the phone
   was forgotten).
 - **Connection:** TCP_NODELAY, keepalive after 30 s idle (every 10 s, 3 probes). A link that is not authenticated
@@ -233,8 +244,8 @@ reached through a gateway.
   answer `ble_only` ("Pairing works only over Bluetooth, next to the light or through a gateway's Bluetooth relay"); the RSSI is checked on the light's Bluetooth connection,
   whether from a phone or a gateway relay (the gateway passes pairing steps only on a relay opened by a signed-in
   admin and only while it hears the light at -75 dBm or better). `pair.open` (admin), `auth.elevate`, `um.trust` and
-  every other sealed op, and the plain `session.token`, `um.join` and `um.directory`, work over a gateway link with
-  the same roles as over Bluetooth.
+  every other sealed op, and the plain `session.token`, `session.login`, `um.join` and `um.directory`, work over a
+  gateway link with the same roles as over Bluetooth.
 - **Update over Bluetooth only:** `fw.begin`, `fw.chunk` and `fw.end` over a gateway link answer `ble_only`
   ("Updating over Bluetooth works only next to the light or through a gateway's Bluetooth relay"). `fw.status`, `fw.fetch` (the light downloads the update
   over its own Wi-Fi) and `fw.cancel` work over a gateway link.
@@ -269,9 +280,11 @@ and `um.directory` (the app detects the feature by them).
 | `um.trust` | admin, a **paired phone's** session (a token session: `forbidden`); over every link | `{pk_um}` → `{pk_d, kid}`: stores `pk_um`, creates the identity key `S_d` (static P-256) and answers its public key; again while pending: a new `S_d` (a different `pk_um` replaces the old one); trusted with the same kid: the same `pk_d`; trusted with another kid: `um_exists` ("This light belongs to another user management. Reset its accounts first."); `busy` while a new firmware is not yet confirmed or an update runs |
 | `um.join` | none (plain) | `{dir, k_dir_box}` → `{seq}`: opens `k_dir_box` with `S_d` (`bad_box`), checks the directory (as `um.directory`) and decrypts it with that `K_dir`; then stores `K_dir` and the directory and the light is **trusted** (see below). Untrusted: `not_trusted`; already trusted with the same kid: as `um.directory` (the box is ignored); `busy` while a new firmware is not yet confirmed or an update runs |
 | `um.directory` | none (plain) | `{dir}` → `{seq}`: kid equal to its own (`wrong_um`); a seq not above the stored one answers `{seq: stored}` and changes nothing; else the signature under `pk_um` (`bad_signature`), decryption with `K_dir` and the plaintext rules (`bad_request`); then stored. Untrusted: `not_trusted`; pending: `not_joined` |
-| `session.token` | none (plain) | `{token, pk_e, n_p}` → `{pk_de, n_d}`: starts a token session (below). `not_trusted`, `not_joined`, `wrong_um`, `bad_token` (format or signature), `expired`, `auth_required` (user missing or gen too old), `bad_request` |
+| `session.token` | none (plain) | `{token, pk_e, n_p}` → `{pk_de, n_d}`: starts a token session (below); an expired token, or one whose gen is behind, still opens this light with a matching grant (see "Grants"). `not_trusted`, `not_joined`, `wrong_um`, `bad_token` (format or signature), `expired`, `auth_required` (user missing or gen too old), `bad_request` |
+| `session.login` | none (plain) | `{pk_e, n_p, box}` → `{pk_de, n_d}`: starts a login session with a user's password (below); who it is comes sealed, from `session.who`. `not_trusted`, `not_joined`, `bad_request`, `bad_box`, `wrong_password`, `locked` (with `retry_after`) |
+| `session.who` | user, a **token or login session** (a paired phone's session: `not_um`) | `{}` → `{user, name, role}`: the session's user (16 hex digits), its name from the current directory and the session's role; sealed, so the answer proves the light (`S_d`) and cannot be rewritten on the way |
 
-The contents prove themselves, so `um.join`, `um.directory` and `session.token` need no session: a directory counts
+The contents prove themselves, so `um.join`, `um.directory`, `session.token` and `session.login` need no session: a directory counts
 only with the signature of the stored `pk_um`, `K_dir` only if a directory signed by `pk_um` decrypts with it, a token
 only with that signature. Garbage changes nothing. A signature is checked only for a higher seq (a lower or equal one
 costs nothing).
@@ -288,8 +301,9 @@ then the frames are OLP1's (`[0x02][counter][GCM]`). The first sealed request pr
 sealed reply proves the light's key (the phone knows `pk_d` from the user management's device list, never from the
 light). **Every sealed request** of a token session is checked in this order: tag → counter (committed only after the
 tag) → the light still trusts the same kid → not expired → the user is in the current directory with token.gen ≥
-user.gen; the role comes from the directory, re-read on every request. Any failure answers `auth_required` and ends
-the session. A token session never counts as an admin phone (the `last_admin` rule of untrusted lights ignores it), and
+user.gen; the role comes from the directory, re-read on every request (a session opened by a grant checks, instead
+of the expiry and token.gen, that the user is in the current directory with the grant's gen). Any failure answers
+`auth_required` and ends the session. A token session never counts as an admin phone (the `last_admin` rule of untrusted lights ignores it), and
 over Bluetooth, directly or through a relay, its sealed request confirms a new firmware like a paired phone's.
 
 **Time.** The light has no clock offline, so it keeps a **time floor** (NVS `um/floor`, u32, Unix time) that only
@@ -301,35 +315,75 @@ stored value: while the time runs on by itself that is at most once per 6 h, a j
 `iat` or a directory's `issued` 6 h or more ahead) is written at once. Offline the estimate may lag (at most 6 h plus
 the time the light was off): an expired token may count that much longer.
 
-**A trusted light has no passwords of its own:**
+**Grants: the light remembers a phone.** So that a phone keeps opening a light it used before, also offline for
+longer than the 90 days of a token (a light in a kindergarten without a gateway), the light keeps up to 8 grants
+(NVS `um/grants`, blob version 1: `ver u8 = 1 | n u8 | n × (pkh 16 | user 8 | gen u32 | used u32)`, pkh =
+SHA-256(`pk_phone`)[0..16], `used` = the light's time estimate). A grant is created or refreshed by every successful
+`session.token` and every successful `session.login`, one per phone (`pk_phone`), **only once the session's first
+sealed request has passed** (it proves `pk_phone`: a sniffed or replayed token, or a login for a key the phone does not
+hold, creates and refreshes nothing), and only while the user is still current with that gen: written only
+when it is new or its user or gen changed, `used` at most once per 24 h; when all 8 are taken the one used longest
+ago is replaced. `session.token` with an **expired** token, or one whose gen is behind, still opens **this** light
+when the signature and kid are valid, a grant matches the token's `pk_phone` and user, and the grant's gen equals
+the user's gen in the current directory. The role always comes from the directory. A grant has **no time limit**: it
+ends only when a newer directory changes (gen) or removes its user (dropped when that directory is stored), at
+`reset.accounts` and at the factory reset. The handshake is unchanged: the phone proves `pk_phone` each time. A grant
+is local state, not a credential: the light never issues a token (only the authority signs).
 
-- At `um.join` the admin and user passwords of the light are erased, its web logins end, and every paired phone is
-  stored as a user phone. Admin comes only from a token of an admin, or from an admin's password of the directory.
-- **`auth.elevate`** on a trusted light checks the password against the directory (one PBKDF2 with the directory's
-  salt and iteration count, then compared with every user in constant time; the light's failure lock counts): an
-  admin's password raises **the running session only** to admin and saves nothing; the session remembers that user's
-  id and gen and drops back to its own role when a newer directory changes or removes that user. Another user's
-  password answers `wrong_password`.
+**The price** (decided): a lost phone can still open the lights it used before, with no time limit, as long as they
+have not heard that something changed. If a phone is lost:
+
+1. Change that user's password, or remove the user (app, **Users**).
+2. Make sure every light hears of it. A light that a gateway reaches does so by itself. For a light without a
+   gateway, open it once with another signed-in phone that has been near a gateway since the change.
+
+Until step 2 is done for a light, the lost phone still opens that light.
+
+**Login session (`session.login`).** The fallback for a light this phone has never opened while its token is
+expired (or behind) and no gateway is in reach: the user types the password once. The phone sends a fresh key `pk_e`,
+16 random bytes `n_p` and `box` = base64url(`iv 12 | ct`), ct = AES-256-GCM(K, iv, AAD `session.login`, `pk_phone 65 |
+password` (1–128 bytes, no NUL)) ‖ tag, with K = HKDF-SHA256(ECDH(`e_p`, `S_d`), salt `n_p`, `athena-light-login-v1`).
+The phone knows `pk_d` from its device list, so a fake light cannot open the box (`bad_box`, nothing counted). The
+light checks the password against the directory (one PBKDF2 with the directory's salt and iteration count, compared
+with every user in constant time; the light's failure lock counts, `wrong_password`, `locked` with `retry_after`),
+makes `e_d` (`pk_de`) and `n_d`, and both derive IKM = ECDH(`e_d`, `pk_phone`) ‖ ECDH(`e_d`, `pk_e`) ‖
+ECDH(`S_d`, `pk_e`) (96 bytes, as for `session.token`: the first sealed request proves the phone's static key), salt =
+`n_p` ‖ `n_d` ‖ SHA-256(box bytes), `k_p2d` / `k_d2p` = HKDF-SHA256(IKM, salt, `OLP1 login p2d` / `OLP1 login d2p`).
+The session holds the user's id and gen: every sealed request is checked tag → counter → the light still trusts the
+same kid → the user is in the current directory with that gen; the role comes from the directory; a newer directory
+that changes or removes the user ends it. The plain reply is only `{pk_de, n_d}`: it is not authenticated, so it names
+nobody. Who the password belongs to the phone asks with its first sealed request, `session.who` → `{user, name, role}`
+(16 hex digits; the name from the directory; `admin` / `user`); only that sealed answer proves the light, and only on
+it does a phone signed in as another user switch to this one (app README, "Switching user at a light"). The grant
+for `pk_phone` is stored after the first sealed request (see "Grants").
+
+**A trusted light has no passwords and no phones of its own:**
+
+- At `um.join` the admin and user passwords of the light are erased, its web logins end, and **its phone table is
+  deleted** (sessions of paired phones end). Admin comes only from a token, a grant or a login of an admin of the
+  directory. A pending light (`um.trust` done, not joined yet) still has its phones, so it can be set up.
+- `session.start`, `pair.start` (also through a relay), `pair.open`, `auth.elevate` and `auth.drop` answer
+  `sign_in_required` ("Sign in in the Athena Home app"); `settings.schema` leaves out the Phones group. Recovery when
+  no admin can sign in: `reset.accounts` by a signed-in admin, else the factory reset.
 - **Web login** checks the directory the same way: an admin's password logs in as admin, a user's as user; the login
   remembers the user's id and gen, so a newer directory that changes or removes the user ends it. The 30-minute
   admin set-up on the web page is gone.
 - `auth.set_admin`, `auth.set_user` and `auth.clear_user` (and the web page's password forms) answer `um_managed`
   ("Users are managed in the Athena Home app."); `settings.schema` leaves out the groups Admin password and User
-  password. `auth.drop` on a trusted light ends a password elevation of this session (`{role: "user"}`); for a token
-  session it answers `um_managed`.
-- A phone paired with a trusted light (directly or through a relay) is always a user phone.
+  password.
 - **Moving to another user management:** `reset.accounts` (it wipes `um`). **When the authority is lost:**
   `reset.accounts` by an admin whose token is still valid, else the factory reset.
 
-**Directory with verifiers on the light** (decided): the light can check passwords offline (web login, Become admin)
-without a gateway. The price: a stolen light carries `K_dir` and every user's verifier (PBKDF2, one-way; no flash
+**Directory with verifiers on the light** (decided): the light can check passwords offline (web login,
+`session.login`) without a gateway. The price: a stolen light carries `K_dir` and every user's verifier (PBKDF2, one-way; no flash
 encryption), so the passwords can be guessed offline; the iteration count is set as high as the light allows (a login
 about 1 s). **Offline limit:** a light that no gateway reaches learns of a changed or removed password, or a changed
 role, only when a phone with a newer directory connects to it (the app hands over its directory first when
 `hello.um.seq` is lower).
 
-**Stored (NVS namespace `um`):** `pk` (`pk_um`, 65), `sd` (`S_d`, 32), `kdir` (32), `dir` (the directory, at most 605
-bytes) and `floor` (u32). Nothing of it is ever logged.
+**Stored (NVS namespace `um`):** `pk` (`pk_um`, 65), `sd` (`S_d`, 32), `kdir` (32), `dir` (the directory, at most 869
+bytes), `floor` (u32) and `grants` (at most 258 bytes). Nothing of it is ever logged (a password, a token, a key or a
+grant never; only states, seq numbers, counts and error codes).
 
 ## Matrix
 
@@ -375,8 +429,8 @@ again.
 ## Reset
 
 - **Accounts & settings** (app on an admin phone or as a signed-in admin: Settings → Reset; or Admin area on the web
-  page): erases passwords, logins, paired phones, name, certificate, the saved light and the user management (`um`:
-  the light is untrusted afterwards). Wi-Fi stays. The light restarts; the app removes it from its list. The next
+  page): erases passwords, logins, paired phones, name, certificate, the saved light and the user management (`um`,
+  grants included: the light is untrusted afterwards). Wi-Fi stays. The light restarts; the app removes it from its list. The next
   start **opens the pairing window by itself** (5 minutes, as after plugging it in; a flag in NVS `sys/pair_boot`,
   cleared at that start), so it can be paired again through a gateway's relay without touching it; then the first
   phone becomes the admin phone, or set an admin password on the web page within the first 30 minutes. The app
@@ -386,7 +440,7 @@ again.
   in the app. An admin phone can do the same without a restart: Settings → Wi-Fi → **Forget Wi-Fi**.
 - **Factory reset without the website**: plug in, unplug again within 5 s – do that four times. Leave it plugged in
   the fifth time: Wi-Fi, passwords, logins, paired phones, name, certificate, the saved light and the user management
-  are erased (the whole NVS). The light starts on Bluetooth only with the pairing window open: set it up again as
+  (grants included) are erased (the whole NVS). The light starts on Bluetooth only with the pairing window open: set it up again as
   under "First setup", or through a gateway (Add a light through a gateway). This is the one task that needs the
   light's power supply.
 

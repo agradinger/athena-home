@@ -8,11 +8,15 @@
   2. pair.start answers ble_only (pairing only over Bluetooth);
   3. a message length of 0 closes the connection;
   4. a third connection is not served while 2 are open (and is served once one of them closes);
-  5. garbage session.token, um.directory and um.join answer an error and change nothing (hello's um stays the same);
-  6. a link without an authenticated session closes after about 10 s, also after a refused session.token.
+  5. garbage session.token, session.login, um.directory and um.join answer an error and change nothing (hello's um
+     stays the same); 6 garbage session.login boxes in a row never answer wrong_password or locked (a box that does
+     not open is not a password try: the failure lock does not move);
+  6. a link without an authenticated session closes after about 10 s, also after a refused session.token and a refused
+     session.login.
 
 Needs no other gateway link to be open (e.g. a real gateway in use). Sends only plain hello, pair.start and random
-bytes as token, directory and key box, never a real key, token or password. Exit code 0 = all passed, 1 = a check failed, 2 = the light was not reachable.
+bytes as token, directory, key box and login box (with the public TEST key of app/test/vectors/um-v1.json as pk_e, so
+the light gets as far as opening the box), never a real key, token or password. Exit code 0 = all passed, 1 = a check failed, 2 = the light was not reachable.
 """
 import argparse
 import base64
@@ -28,6 +32,11 @@ MSG_MAX = 4096
 IDLE_S = 10.0          # the light closes a link without an authenticated session after 10 s
 IDLE_SLACK_S = (-1.0, 3.0)
 NOT_SERVED_WAIT_S = 2.5
+LOGIN_TRIES = 6        # more than the 4 free failures of the light's lock
+# the public TEST key e of session_login in app/test/vectors/um-v1.json: a valid curve point, no secret
+TEST_PK_E = bytes.fromhex(
+    "04f2292a0fcc8645e9420eab007c28d94a96a4767874a86e21305d3c1a84d53d8ac35967333d94a54ce29c3014c1bc7cdaa6e9ed9752bb10"
+    "667494c923cc0cb4b3")
 
 
 class Closed(Exception):
@@ -36,6 +45,11 @@ class Closed(Exception):
 
 def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def garbage_login():
+    """session.login args: the TEST pk_e, a random n_p and a random box of a valid length (it never opens)."""
+    return {"pk_e": b64url(TEST_PK_E), "n_p": b64url(os.urandom(16)), "box": b64url(os.urandom(12 + 65 + 20 + 16))}
 
 
 def connect(host, port, timeout):
@@ -196,13 +210,16 @@ class Probe:
                                    "n_p": b64url(os.urandom(16))}),
                 ("um.directory", {"dir": b64url(os.urandom(200))}),
                 ("um.join", {"dir": b64url(os.urandom(200)), "k_dir_box": b64url(os.urandom(125))}),
-            )
+            ) + tuple(("session.login", garbage_login()) for _ in range(LOGIN_TRIES))
             for i, (op, args) in enumerate(cases):
                 r = request(s, 2 + i, op, args, self.timeout)
                 code = (r.get("error") or {}).get("code")
                 self.result(r.get("ok") is False and isinstance(code, str), "%s with garbage: an error" % op,
                             code if r.get("ok") is False else json.dumps(r)[:200])
-            after = (request(s, 9, "hello", {}, self.timeout).get("data") or {}).get("um")
+                if op == "session.login":
+                    self.result(code not in ("wrong_password", "locked"), "garbage session.login is no password try",
+                                str(code))
+            after = (request(s, 99, "hello", {}, self.timeout).get("data") or {}).get("um")
             self.result(after == before, "garbage changes nothing (hello um)", json.dumps(after))
         finally:
             close_quietly(s)
@@ -216,10 +233,11 @@ class Probe:
             if r.get("ok") is not True:
                 self.result(False, "idle link closes after about 10 s", "hello failed")
                 return
-            # a refused session.token gives no session either
+            # a refused session.token or session.login gives no session either
             request(s, 2, "session.token", {"token": b64url(os.urandom(167)),
                                             "pk_e": b64url(b"\x04" + os.urandom(64)),
                                             "n_p": b64url(os.urandom(16))}, self.timeout)
+            request(s, 3, "session.login", garbage_login(), self.timeout)
             limit = IDLE_S + IDLE_SLACK_S[1] - (time.monotonic() - start)
             closed = closed_within(s, max(limit, 0.1))
             took = time.monotonic() - start

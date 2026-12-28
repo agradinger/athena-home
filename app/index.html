@@ -85,6 +85,25 @@
   </div>
 </section>
 
+<!-- sign in at the light: the light checks the password itself. Asked once; never saved, kept in memory only while a
+     sign-in as another user is still pending -->
+<section data-view="login" hidden>
+  <header class="top">
+    <h1>Sign in at the light<span class="sub" id="login_name"></span></h1>
+  </header>
+  <div class="card">
+    <div class="muted">To open this light now, enter your password. The light checks it itself. It is never saved on this phone.</div>
+    <form id="login_form">
+      <input type="password" id="login_pw" autocomplete="current-password" aria-label="Password" placeholder="Password">
+      <div class="row">
+        <button class="btn sec" type="button" id="login_cancel">Cancel</button>
+        <button class="btn" type="submit" id="login_ok">Sign in</button>
+      </div>
+    </form>
+    <div class="msg" id="login_msg" role="alert"></div>
+  </div>
+</section>
+
 <!-- one light -->
 <section data-view="light" hidden>
   <header class="top" id="light_header">

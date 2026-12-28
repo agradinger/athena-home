@@ -1,7 +1,8 @@
 /*
  * The light's side of the user management (README "User management"), pure C: the time floor and estimate, the role
  * mapping, which directory to take, the token check of session.token and of every sealed request of a token session,
- * the password lookup in the directory with the failure lock (web login, auth.elevate), and ending web logins of
+ * the grants (the light remembers a phone, README "Grants") and the token admission with a grant,
+ * the password lookup in the directory with the failure lock (web login, session.login), and ending web logins of
  * users a newer directory changed or removed. The byte layouts are shared/components/um_format; the crypto (ECDSA,
  * ECDH, HKDF, AES-GCM, PBKDF2) is in components/lamp_crypto, called by main/.
  *
@@ -109,6 +110,69 @@ um_tok_check_t um_token_check(const um_token_t *t, const uint8_t own_kid[UM_KID_
 
 /** "wrong_um", "expired" or "auth_required"; NULL for UM_TOK_OK. */
 const char *um_tok_error(um_tok_check_t c);
+
+/* ---------------------------------------------------------------- grants */
+
+#define UM_GRANTS_MAX 8
+#define UM_GRANT_PKH_LEN 16                                     /**< SHA-256(pk_phone)[0..16] */
+#define UM_GRANT_LEN (UM_GRANT_PKH_LEN + UM_ID_LEN + 4 + 4)     /**< pkh | user | gen u32 | used u32 */
+#define UM_GRANTS_BLOB_MAX (2 + UM_GRANTS_MAX * UM_GRANT_LEN)   /**< ver u8 = 1 | n u8 | n grants: 258 */
+#define UM_GRANT_USED_STEP_S (24u * 3600u)                      /**< used is written at most once per 24 h */
+
+/** One phone the light remembers: its key hash, the user it opened the light as, that user's gen then, when used. */
+typedef struct {
+    uint8_t pkh[UM_GRANT_PKH_LEN];
+    uint8_t user[UM_ID_LEN];
+    uint32_t gen;
+    uint32_t used; /**< the light's time estimate */
+} um_grant_t;
+
+typedef struct {
+    uint8_t n;
+    um_grant_t g[UM_GRANTS_MAX];
+} um_grants_t;
+
+void um_grants_init(um_grants_t *t);
+
+/** Blob version 1, at most UM_GRANTS_MAX, exactly 2 + n * UM_GRANT_LEN bytes. @return false (t empty) otherwise */
+bool um_grants_decode(um_grants_t *t, const uint8_t *in, size_t len);
+
+/** @return the blob's length, 0 if out is too small */
+size_t um_grants_encode(const um_grants_t *t, uint8_t *out, size_t size);
+
+/** Index of the grant of this phone (pkh), -1 if none. One grant per phone. */
+int um_grant_find(const um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN]);
+
+/**
+ * A successful session.token with a valid token, or a session.login: create or refresh the phone's grant (user and
+ * gen as now). A new grant, or a changed user or gen, sets used = now; else used moves only when now is at least
+ * UM_GRANT_USED_STEP_S after it. When all are taken, the one used longest ago is replaced.
+ * @return true if t changed (write it)
+ */
+bool um_grant_note(um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN], uint32_t gen,
+                   uint32_t now);
+
+/**
+ * A newer directory was stored: drop every grant whose user is gone or whose gen is no longer the user's gen.
+ * @return the number dropped (write t if > 0)
+ */
+size_t um_grants_prune(um_grants_t *t, const um_dir_plain_t *dir);
+
+/**
+ * The grant of this phone and user whose gen equals the user's gen in dir. gen: that gen (may be NULL).
+ * @return its index, -1 if none
+ */
+int um_grant_match(const um_grants_t *t, const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN],
+                   const um_dir_plain_t *dir, uint32_t *gen);
+
+/**
+ * session.token: a token whose signature the caller verified. A token that passes um_token_check() opens the light
+ * (by_grant false); an expired one, or one whose gen is behind, opens it only with a matching grant (by_grant true).
+ * gen: the gen the session keeps (the user's gen in dir); role: from dir. Every other result is um_token_check()'s.
+ */
+um_tok_check_t um_token_admit(const um_token_t *t, const uint8_t own_kid[UM_KID_LEN], const um_dir_plain_t *dir,
+                              uint32_t estimate, const um_grants_t *grants, const uint8_t pkh[UM_GRANT_PKH_LEN],
+                              bool *by_grant, uint32_t *gen, cmd_role_t *role);
 
 /* ---------------------------------------------------------------- password lookup */
 

@@ -12,10 +12,13 @@
  *   token ATK1  ver 1 | kid 8 | user 8 | gen u32 | role u8 | iat u32 | exp u32 | jti 8 | pk_phone 65 | sig   (167)
  *   dir AUD1    ver 1 | kid 8 | seq u32 | issued u32 | salt 16 | iter u32 | iv 12 | ct_len u16 | ct | sig
  *               ct = AES-256-GCM(K_dir, iv, AAD = the 51 header bytes, plaintext) || tag
- *               plaintext = n_users u8 | n_users x (id 8 | gen u32 | role u8 | verifier 32) | n_gw u8 | n_gw x
+ *               plaintext = n_users u8 | n_users x (id 8 | gen u32 | role u8 | name_len u8 | name 1..32 (UTF-8) |
+ *               verifier 32) | n_gw u8 | n_gw x
  *               (gw_id 6 | pkh 8)
  *   cert GWC1   ver 1 | kid 8 | gw_id 6 | pk 65 | iat u32 | sig                                                (148)
  *   k_dir_box   pk_e 65 | iv 12 | ct 48; K = HKDF(ECDH(e, pk_to), pk_e || pk_to, "athena-kdir-v1"), AAD kid (125)
+ *   login box   iv 12 | ct; ct = AES-256-GCM(K, iv, AAD "session.login", pk_phone 65 | password 1..128) || tag,
+ *               K = HKDF(ECDH(e_p, S_d), salt n_p, "athena-light-login-v1")                               (94..221)
  */
 #pragma once
 
@@ -54,11 +57,13 @@ extern "C" {
 #define UM_TOKEN_BODY_LEN 103
 #define UM_TOKEN_LEN (UM_TOKEN_BODY_LEN + UM_SIG_LEN)
 #define UM_DIR_HDR_LEN 51
-#define UM_DIR_USER_LEN (UM_ID_LEN + 4 + 1 + UM_VERIFIER_LEN)
+#define UM_NAME_MAX 32 /**< bytes of a user's name in the directory (a label; valid UTF-8, no control characters) */
+#define UM_DIR_USER_MIN (UM_ID_LEN + 4 + 1 + 1 + 1 + UM_VERIFIER_LEN)  /**< 47: a one-byte name */
+#define UM_DIR_USER_MAX (UM_DIR_USER_MIN - 1 + UM_NAME_MAX)          /**< 78 */
 #define UM_DIR_GW_LEN (UM_GW_ID_LEN + UM_PKH_LEN)
-#define UM_DIR_PLAIN_MIN (1 + UM_DIR_USER_LEN + 1)
-#define UM_DIR_PLAIN_MAX (1 + UM_USERS_MAX * UM_DIR_USER_LEN + 1 + UM_GWS_MAX * UM_DIR_GW_LEN)
-#define UM_DIR_MAX (UM_DIR_HDR_LEN + UM_DIR_PLAIN_MAX + UM_TAG_LEN + UM_SIG_LEN) /**< 605 */
+#define UM_DIR_PLAIN_MIN (1 + UM_DIR_USER_MIN + 1)
+#define UM_DIR_PLAIN_MAX (1 + UM_USERS_MAX * UM_DIR_USER_MAX + 1 + UM_GWS_MAX * UM_DIR_GW_LEN) /**< 738 */
+#define UM_DIR_MAX (UM_DIR_HDR_LEN + UM_DIR_PLAIN_MAX + UM_TAG_LEN + UM_SIG_LEN)               /**< 869 */
 #define UM_CERT_BODY_LEN 84
 #define UM_CERT_LEN (UM_CERT_BODY_LEN + UM_SIG_LEN)
 #define UM_KBOX_LEN (UM_PK_LEN + UM_IV_LEN + UM_KEY_LEN + UM_TAG_LEN)
@@ -75,6 +80,10 @@ extern "C" {
 #define UM_L_ROUTE_MSG "athena-gw-route-v1\n"
 #define UM_L_TOK_P2D "OLP1 token p2d"
 #define UM_L_TOK_D2P "OLP1 token d2p"
+#define UM_L_LOGIN "athena-light-login-v1"
+#define UM_L_LOGIN_P2D "OLP1 login p2d"
+#define UM_L_LOGIN_D2P "OLP1 login d2p"
+#define UM_L_LOGIN_AAD "session.login"
 
 #define UM_SIGNED_MAX (sizeof(UM_L_DIR) - 1 + UM_DIR_MAX - UM_SIG_LEN) /**< the longest signed input (a directory) */
 #define UM_BOX_SALT_LEN (UM_NONCE_LEN + 2 * UM_PK_LEN)                 /**< um.setup / um.login: 146 */
@@ -83,6 +92,13 @@ extern "C" {
 #define UM_KBOX_SALT_LEN (2 * UM_PK_LEN)
 #define UM_TOK_IKM_LEN (3 * UM_KEY_LEN)
 #define UM_TOK_SALT_LEN (2 * UM_NONCE_LEN + UM_HASH_LEN)
+#define UM_PW_MAX 128                                    /**< bytes of a password */
+#define UM_LOGIN_PT_MIN (UM_PK_LEN + 1)
+#define UM_LOGIN_PT_MAX (UM_PK_LEN + UM_PW_MAX)
+#define UM_LOGIN_BOX_MIN (UM_IV_LEN + UM_LOGIN_PT_MIN + UM_TAG_LEN) /**< 94 */
+#define UM_LOGIN_BOX_MAX (UM_IV_LEN + UM_LOGIN_PT_MAX + UM_TAG_LEN) /**< 221 */
+#define UM_LOGIN_IKM_LEN (3 * UM_KEY_LEN)
+#define UM_LOGIN_SALT_LEN (2 * UM_NONCE_LEN + UM_HASH_LEN)
 #define UM_DEV_MAX 32 /**< bytes of a light id in the route MAC */
 #define UM_ROUTE_INPUT_MAX (sizeof(UM_L_ROUTE_MSG) - 1 + 1 + UM_DEV_MAX + 1 + 3 + UM_HASH_LEN)
 
@@ -172,6 +188,7 @@ typedef struct {
     uint8_t id[UM_ID_LEN];
     uint32_t gen;
     uint8_t role;
+    char name[UM_NAME_MAX + 1]; /**< 1..UM_NAME_MAX bytes of valid UTF-8 without control characters, NUL-terminated */
     uint8_t verifier[UM_VERIFIER_LEN];
 } um_dir_user_t;
 
@@ -187,10 +204,16 @@ typedef struct {
     um_dir_gw_t gws[UM_GWS_MAX];
 } um_dir_plain_t;
 
-/** Parse the decrypted plaintext: 1..8 users with valid roles and no id twice, 0..8 gateways, nothing after. */
+/** A user's name in the directory: 1..UM_NAME_MAX bytes of well-formed UTF-8 without control characters (C0, DEL,
+ *  C1), the gateway's rules for a name. */
+bool um_name_valid(const uint8_t *s, size_t len);
+
+/** Parse the decrypted plaintext: 1..8 users with valid roles, valid names (um_name_valid()) and no id twice, 0..8
+ *  gateways, nothing after. */
 bool um_dir_plain_parse(const uint8_t *in, size_t len, um_dir_plain_t *out);
 
-/** Encode the plaintext (same rules). @return its length, 0 if invalid or out is too small */
+/** Encode the plaintext (same rules; a name is the NUL-terminated string in name). @return its length, 0 if invalid or
+ *  out is too small */
 size_t um_dir_plain_encode(const um_dir_plain_t *p, uint8_t *out, size_t size);
 
 /** Index of the user with this id, -1 if none. */
@@ -267,6 +290,34 @@ void um_tok_ikm(const uint8_t z1[UM_KEY_LEN], const uint8_t z2[UM_KEY_LEN], cons
 /** session.token: salt n_p || n_d || SHA-256(token) (info UM_L_TOK_P2D / UM_L_TOK_D2P). */
 void um_tok_salt(const uint8_t n_p[UM_NONCE_LEN], const uint8_t n_d[UM_NONCE_LEN],
                  const uint8_t token_hash[UM_HASH_LEN], uint8_t out[UM_TOK_SALT_LEN]);
+
+/* ---------------------------------------------------------------- session.login (the light) */
+
+/**
+ * Split a login box: iv (the first 12 bytes) and ct (plaintext + tag), UM_LOGIN_BOX_MIN..UM_LOGIN_BOX_MAX bytes.
+ * @return false (iv and ct NULL) otherwise
+ */
+bool um_login_box_split(const uint8_t *raw, size_t len, const uint8_t **iv, const uint8_t **ct, size_t *ct_len);
+
+/**
+ * Read the opened plaintext pk_phone 65 | password: pk_phone uncompressed, the password 1..UM_PW_MAX bytes without a
+ * NUL. pw points into pt. @return false otherwise
+ */
+bool um_login_pt_parse(const uint8_t *pt, size_t len, uint8_t pk_phone[UM_PK_LEN], const uint8_t **pw,
+                       size_t *pw_len);
+
+/** pk_phone | password (same rules). @return its length, 0 if invalid or out is too small */
+size_t um_login_pt_encode(const uint8_t pk_phone[UM_PK_LEN], const uint8_t *pw, size_t pw_len, uint8_t *out,
+                          size_t size);
+
+/** session.login: IKM ECDH(e_d, pk_phone) || ECDH(e_d, pk_e) || ECDH(S_d, pk_e) (pk_phone from the box: the
+ *  phone proves its static key with the first sealed request, as for session.token). */
+void um_login_ikm(const uint8_t z1[UM_KEY_LEN], const uint8_t z2[UM_KEY_LEN], const uint8_t z3[UM_KEY_LEN],
+                  uint8_t out[UM_LOGIN_IKM_LEN]);
+
+/** session.login: salt n_p || n_d || SHA-256(box bytes) (info UM_L_LOGIN_P2D / UM_L_LOGIN_D2P). */
+void um_login_salt(const uint8_t n_p[UM_NONCE_LEN], const uint8_t n_d[UM_NONCE_LEN],
+                   const uint8_t box_hash[UM_HASH_LEN], uint8_t out[UM_LOGIN_SALT_LEN]);
 
 /** 16 lowercase hex digits of an 8-byte id or kid; out needs 17 bytes (terminated). */
 void um_id_hex(const uint8_t id[UM_ID_LEN], char out[2 * UM_ID_LEN + 1]);

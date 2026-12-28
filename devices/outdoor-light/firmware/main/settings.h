@@ -54,6 +54,7 @@ extern "C" {
 #define SETTINGS_KEY_UM_KDIR "kdir"
 #define SETTINGS_KEY_UM_DIR "dir"
 #define SETTINGS_KEY_UM_FLOOR "floor"
+#define SETTINGS_KEY_UM_GRANTS "grants"
 
 /** nvs_flash_init(), erasing NVS if its format is outdated. */
 esp_err_t settings_init(void);

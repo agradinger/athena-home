@@ -27,8 +27,5 @@
 {"type":"action","id":"diag","op":"diag.get","label":"Show diagnostics"},
 {"type":"action","id":"log","op":"diag.log","label":"Show log"}]},
 {"id":"reset","label":"Reset","role":"admin","items":[
-{"type":"action","id":"reset_accounts","op":"reset.accounts","label":"Reset accounts & settings","confirm":"Erase passwords, phones, name, certificate, the saved light and the user management? Wi-Fi stays. The light restarts with pairing open: pair again, next to it or through a gateway."}]},
-{"id":"elevate","label":"Become admin","role":"user","items":[
-{"type":"form","id":"elevate","op":"auth.elevate","submit":"Become admin","inputs":[
-{"name":"password","label":"Admin password","kind":"password"}]}]}
+{"type":"action","id":"reset_accounts","op":"reset.accounts","label":"Reset accounts & settings","confirm":"Erase passwords, phones, name, certificate, the saved light and the user management? Wi-Fi stays. The light restarts with pairing open: pair again, next to it or through a gateway."}]}
 ]}

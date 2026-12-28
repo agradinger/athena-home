@@ -6,7 +6,7 @@ import { b64url, field, hex, randomBytes, wipe } from "./bytes.js";
 import { DEFAULT_PACKET, Reassembler, fragment, packetSizeForMtu } from "./frame.js";
 import { KIND_GATEWAY, KIND_PLAIN, KIND_SEALED, ProtoError, SealedChannel, decodeGateway, decodePlain, encodeGateway, encodePlain, importAesKey } from "./proto.js";
 import { NONCE_LEN, generateKeyPair } from "./pairing.js";
-import { tokenKeys } from "./um.js";
+import { lightLoginBox, loginKeys, tokenKeys } from "./um.js";
 
 export const REQUEST_TIMEOUT_MS = 15000;
 
@@ -132,6 +132,40 @@ export class Client {
       wipe(k.p2d);
       wipe(k.d2p);
     }
+  }
+
+  // session.login on a trusted light this phone cannot open with its token, no gateway in reach (app README "Sign in at
+  // the light"): the password and pkPhone sealed to the light's pkD (from the device list); the light finds the user
+  // by the password. Who that is comes only from the first sealed request, session.who (it proves pk_phone to the
+  // light and S_d to the phone; the plain reply could be rewritten): resolves with its {user (16 hex digits), name,
+  // role} (the app switches to that user if it is not the account's, lib/um.js accountSwitch). The keys bind
+  // privateKey (the account's static key of pkPhone). opts.keyPair, opts.nonce, opts.iv: test vectors only.
+  async startLoginSession(password, privateKey, pkPhone, pkD, opts = {}) {
+    const e = opts.keyPair || (await generateKeyPair());
+    const nP = opts.nonce || randomBytes(NONCE_LEN);
+    const box = await lightLoginBox(e.privateKey, pkD, nP, pkPhone, password, { iv: opts.iv });
+    const r = await this.request("session.login", { pk_e: b64url(e.pk), n_p: b64url(nP), box: b64url(box) });
+    const pkDe = field(r, "pk_de", 65);
+    const nD = field(r, "n_d", NONCE_LEN);
+    const k = await loginKeys(privateKey, e.privateKey, pkDe, pkD, nP, nD, box);
+    try {
+      this.channel = new SealedChannel(await importAesKey(k.p2d), await importAesKey(k.d2p));
+    } finally {
+      wipe(k.p2d);
+      wipe(k.d2p);
+    }
+    let who;
+    try {
+      who = await this.request("session.who", {});
+      if (!who || typeof who.user !== "string" || !/^[0-9a-f]{16}$/.test(who.user) || (who.role !== "admin" && who.role !== "user") ||
+          typeof who.name !== "string" || !who.name || new TextEncoder().encode(who.name).length > 32) {
+        throw new ProtoError("bad_reply", "session.who: user, name and role expected");
+      }
+    } catch (err) {
+      this.channel = null; // not proven: no session
+      throw err;
+    }
+    return { user: who.user, name: who.name, role: who.role };
   }
 
   receivePacket(packet) {

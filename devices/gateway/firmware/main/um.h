@@ -52,7 +52,7 @@ const char *gw_um_route_auth(int slot, uint32_t gen, const char *dev, const char
                              const char **message);
 
 /** The newest directory as base64url (out of at least UM_DIR_B64_SIZE bytes) and its seq. @return false without one */
-#define UM_DIR_B64_SIZE 820
+#define UM_DIR_B64_SIZE ((UM_DIR_MAX + 2) / 3 * 4 + 1) /* 1161: the largest directory (8 users with 32-byte names) */
 bool gw_um_dir_b64(char *out, size_t size, uint32_t *seq);
 
 /** Console: the state without any secret (um_status). */

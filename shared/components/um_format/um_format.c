@@ -17,6 +17,66 @@ static uint32_t get32(const uint8_t *p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
+/* Length of a well-formed UTF-8 sequence at s (max bytes available) and its code point, 0 if malformed (overlong,
+ * surrogate, above U+10FFFF, truncated): the rules of the gateway's and the light's text checks. */
+static size_t utf8_seq(const uint8_t *s, size_t max, uint32_t *cp)
+{
+    const uint8_t c = s[0];
+    size_t len;
+    uint32_t v;
+    uint32_t min;
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if (c >= 0xC2 && c <= 0xDF) {
+        len = 2;
+        v = c & 0x1Fu;
+        min = 0x80;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        len = 3;
+        v = c & 0x0Fu;
+        min = 0x800;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        len = 4;
+        v = c & 0x07u;
+        min = 0x10000;
+    } else {
+        return 0;
+    }
+    if (len > max) {
+        return 0;
+    }
+    for (size_t i = 1; i < len; i++) {
+        if ((s[i] & 0xC0) != 0x80) {
+            return 0;
+        }
+        v = (v << 6) | (s[i] & 0x3Fu);
+    }
+    if (v < min || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
+        return 0;
+    }
+    *cp = v;
+    return len;
+}
+
+bool um_name_valid(const uint8_t *s, size_t len)
+{
+    if (s == NULL || len < 1 || len > UM_NAME_MAX) {
+        return false;
+    }
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = 0;
+        const size_t n = utf8_seq(s + i, len - i, &cp);
+        if (n == 0 || cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)) {
+            return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
 bool um_role_valid(uint8_t role)
 {
     return role == UM_ROLE_USER || role == UM_ROLE_ADMIN;
@@ -235,43 +295,58 @@ bool um_dir_plain_parse(const uint8_t *in, size_t len, um_dir_plain_t *out)
     if (in == NULL || len < UM_DIR_PLAIN_MIN) {
         return false;
     }
-    um_dir_plain_t p;
-    memset(&p, 0, sizeof(p));
+    /* parsed in place (no second copy on the stack: the struct is about 760 bytes); zeroed again on any failure */
+    um_dir_plain_t *const p = out;
     size_t o = 0;
-    p.n_users = in[o++];
-    if (p.n_users < 1 || p.n_users > UM_USERS_MAX || len < o + (size_t)p.n_users * UM_DIR_USER_LEN + 1) {
-        return false;
+    p->n_users = in[o++];
+    if (p->n_users < 1 || p->n_users > UM_USERS_MAX) {
+        goto bad;
     }
-    for (size_t i = 0; i < p.n_users; i++) {
-        um_dir_user_t *u = &p.users[i];
+    for (size_t i = 0; i < p->n_users; i++) {
+        um_dir_user_t *u = &p->users[i];
+        if (len < o + UM_DIR_USER_MIN - 1) { /* everything but the name */
+            goto bad;
+        }
         memcpy(u->id, in + o, UM_ID_LEN);
         o += UM_ID_LEN;
         u->gen = get32(in + o);
         o += 4;
         u->role = in[o++];
+        const size_t nl = in[o++];
+        if (nl < 1 || nl > UM_NAME_MAX || len < o + nl + UM_VERIFIER_LEN || !um_name_valid(in + o, nl)) {
+            goto bad;
+        }
+        memcpy(u->name, in + o, nl);
+        u->name[nl] = '\0';
+        o += nl;
         memcpy(u->verifier, in + o, UM_VERIFIER_LEN);
         o += UM_VERIFIER_LEN;
         if (!um_role_valid(u->role)) {
-            return false;
+            goto bad;
         }
         for (size_t j = 0; j < i; j++) {
-            if (memcmp(p.users[j].id, u->id, UM_ID_LEN) == 0) {
-                return false;
+            if (memcmp(p->users[j].id, u->id, UM_ID_LEN) == 0) {
+                goto bad;
             }
         }
     }
-    p.n_gws = in[o++];
-    if (p.n_gws > UM_GWS_MAX || len != o + (size_t)p.n_gws * UM_DIR_GW_LEN) {
-        return false;
+    if (len < o + 1) {
+        goto bad;
     }
-    for (size_t i = 0; i < p.n_gws; i++) {
-        memcpy(p.gws[i].gw_id, in + o, UM_GW_ID_LEN);
+    p->n_gws = in[o++];
+    if (p->n_gws > UM_GWS_MAX || len != o + (size_t)p->n_gws * UM_DIR_GW_LEN) {
+        goto bad;
+    }
+    for (size_t i = 0; i < p->n_gws; i++) {
+        memcpy(p->gws[i].gw_id, in + o, UM_GW_ID_LEN);
         o += UM_GW_ID_LEN;
-        memcpy(p.gws[i].pkh, in + o, UM_PKH_LEN);
+        memcpy(p->gws[i].pkh, in + o, UM_PKH_LEN);
         o += UM_PKH_LEN;
     }
-    *out = p;
     return true;
+bad:
+    memset(out, 0, sizeof(*out));
+    return false;
 }
 
 size_t um_dir_plain_encode(const um_dir_plain_t *p, uint8_t *out, size_t size)
@@ -279,19 +354,21 @@ size_t um_dir_plain_encode(const um_dir_plain_t *p, uint8_t *out, size_t size)
     if (p == NULL || out == NULL || p->n_users < 1 || p->n_users > UM_USERS_MAX || p->n_gws > UM_GWS_MAX) {
         return 0;
     }
-    const size_t len = 1 + (size_t)p->n_users * UM_DIR_USER_LEN + 1 + (size_t)p->n_gws * UM_DIR_GW_LEN;
-    if (size < len) {
-        return 0;
-    }
+    size_t len = 1 + 1 + (size_t)p->n_gws * UM_DIR_GW_LEN;
     for (size_t i = 0; i < p->n_users; i++) {
-        if (!um_role_valid(p->users[i].role)) {
+        const size_t nl = strnlen(p->users[i].name, sizeof(p->users[i].name));
+        if (!um_role_valid(p->users[i].role) || !um_name_valid((const uint8_t *)p->users[i].name, nl)) {
             return 0;
         }
+        len += UM_DIR_USER_MIN - 1 + nl;
         for (size_t j = 0; j < i; j++) {
             if (memcmp(p->users[j].id, p->users[i].id, UM_ID_LEN) == 0) {
                 return 0;
             }
         }
+    }
+    if (size < len) {
+        return 0;
     }
     size_t o = 0;
     out[o++] = p->n_users;
@@ -302,6 +379,10 @@ size_t um_dir_plain_encode(const um_dir_plain_t *p, uint8_t *out, size_t size)
         put32(out + o, u->gen);
         o += 4;
         out[o++] = u->role;
+        const size_t nl = strnlen(u->name, sizeof(u->name));
+        out[o++] = (uint8_t)nl;
+        memcpy(out + o, u->name, nl);
+        o += nl;
         memcpy(out + o, u->verifier, UM_VERIFIER_LEN);
         o += UM_VERIFIER_LEN;
     }
@@ -518,6 +599,75 @@ void um_tok_salt(const uint8_t n_p[UM_NONCE_LEN], const uint8_t n_d[UM_NONCE_LEN
     memcpy(out, n_p, UM_NONCE_LEN);
     memcpy(out + UM_NONCE_LEN, n_d, UM_NONCE_LEN);
     memcpy(out + 2 * UM_NONCE_LEN, token_hash, UM_HASH_LEN);
+}
+
+/* ---------------------------------------------------------------- session.login */
+
+bool um_login_box_split(const uint8_t *raw, size_t len, const uint8_t **iv, const uint8_t **ct, size_t *ct_len)
+{
+    if (iv != NULL) {
+        *iv = NULL;
+    }
+    if (ct != NULL) {
+        *ct = NULL;
+    }
+    if (ct_len != NULL) {
+        *ct_len = 0;
+    }
+    if (raw == NULL || iv == NULL || ct == NULL || ct_len == NULL || len < UM_LOGIN_BOX_MIN || len > UM_LOGIN_BOX_MAX) {
+        return false;
+    }
+    *iv = raw;
+    *ct = raw + UM_IV_LEN;
+    *ct_len = len - UM_IV_LEN;
+    return true;
+}
+
+bool um_login_pt_parse(const uint8_t *pt, size_t len, uint8_t pk_phone[UM_PK_LEN], const uint8_t **pw,
+                       size_t *pw_len)
+{
+    if (pw != NULL) {
+        *pw = NULL;
+    }
+    if (pw_len != NULL) {
+        *pw_len = 0;
+    }
+    if (pt == NULL || pk_phone == NULL || pw == NULL || pw_len == NULL || len < UM_LOGIN_PT_MIN ||
+        len > UM_LOGIN_PT_MAX || !um_pk_format_ok(pt, UM_PK_LEN) || memchr(pt + UM_PK_LEN, 0, len - UM_PK_LEN) != NULL) {
+        return false;
+    }
+    memcpy(pk_phone, pt, UM_PK_LEN);
+    *pw = pt + UM_PK_LEN;
+    *pw_len = len - UM_PK_LEN;
+    return true;
+}
+
+size_t um_login_pt_encode(const uint8_t pk_phone[UM_PK_LEN], const uint8_t *pw, size_t pw_len, uint8_t *out,
+                          size_t size)
+{
+    if (pk_phone == NULL || pw == NULL || out == NULL || pw_len < 1 || pw_len > UM_PW_MAX ||
+        !um_pk_format_ok(pk_phone, UM_PK_LEN) || memchr(pw, 0, pw_len) != NULL || size < UM_PK_LEN + pw_len) {
+        return 0;
+    }
+    memcpy(out, pk_phone, UM_PK_LEN);
+    memcpy(out + UM_PK_LEN, pw, pw_len);
+    return UM_PK_LEN + pw_len;
+}
+
+void um_login_ikm(const uint8_t z1[UM_KEY_LEN], const uint8_t z2[UM_KEY_LEN], const uint8_t z3[UM_KEY_LEN],
+                  uint8_t out[UM_LOGIN_IKM_LEN])
+{
+    memcpy(out, z1, UM_KEY_LEN);
+    memcpy(out + UM_KEY_LEN, z2, UM_KEY_LEN);
+    memcpy(out + 2 * UM_KEY_LEN, z3, UM_KEY_LEN);
+}
+
+void um_login_salt(const uint8_t n_p[UM_NONCE_LEN], const uint8_t n_d[UM_NONCE_LEN],
+                   const uint8_t box_hash[UM_HASH_LEN], uint8_t out[UM_LOGIN_SALT_LEN])
+{
+    memcpy(out, n_p, UM_NONCE_LEN);
+    memcpy(out + UM_NONCE_LEN, n_d, UM_NONCE_LEN);
+    memcpy(out + 2 * UM_NONCE_LEN, box_hash, UM_HASH_LEN);
 }
 
 void um_id_hex(const uint8_t id[UM_ID_LEN], char out[2 * UM_ID_LEN + 1])

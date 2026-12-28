@@ -50,10 +50,11 @@ static const char *V_TOKEN_WRONG_KID =
     "ID6UZmUE7Im5nERL29pSqLXNICcb89TF0nAQ_R7gDDxAhYJ_Rb9Cp_DM7uDg_E-OwNSKSQhimpqeKLqcSiCGNohxklsDuq9q"
     "J5VcfPrET-y0CQmDhkD3QuZ66uiAwbA";
 static const char *V_DIR_PLAIN =
-    "03a1a1a1a1a1a1a1a10000000103ae19c8c356eeb3468bef40d6edeff29e9dd1ae147917b0190c5184c8ee761f32b2b2"
-    "b2b2b2b2b2b20000000401dc6136d9d542e3ed91a71c94b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3"
-    "c3c3c30000000201e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e6"
-    "80404407320fdb";
+    "03a1a1a1a1a1a1a1a100000001030c41646d696e20287465737429ae19c8c356eeb3468bef40d6edeff29e9dd1ae1479"
+    "17b0190c5184c8ee761f32b2b2b2b2b2b2b2b200000004010b5573657220287465737429dc6136d9d542e3ed91a71c94"
+    "b7abe5a5526381c9f511f2cb9a5b42f701e7eb4ec3c3c3c3c3c3c3c30000000201125365636f6e642075736572202874"
+    "65737429e332e2c060b17977af12df18d25778193a6f64931c4c38a99dc0e1060f54d67c01a0b1c2d3e4f5e680404407"
+    "320fdb";
 static const char *V_ROUTE_DEV =
     "3c84279a1f60";
 static const char *V_ROUTE_TOKEN_SHA =
@@ -360,6 +361,11 @@ TEST_CASE("um tokens: the authority fills the vector's token body and checks gen
     TEST_ASSERT_EQUAL_INT(-1, idx);
     TEST_ASSERT_EQUAL_INT(GW_TOK_EXPIRED, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP, GW_TOK_USE, &idx));
     TEST_ASSERT_EQUAL_INT(GW_TOK_OK, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP - 1, GW_TOK_USE, &idx));
+    TEST_ASSERT_EQUAL_INT(GW_TOK_EXPIRED, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP, GW_TOK_ADMIN, &idx));
+    /* renew takes an expired token of a current user, at any age (revocation is by gen) */
+    TEST_ASSERT_EQUAL_INT(GW_TOK_OK, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP, GW_TOK_RENEW, &idx));
+    TEST_ASSERT_EQUAL_INT(1, idx);
+    TEST_ASSERT_EQUAL_INT(GW_TOK_OK, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP + 3u * 365u * 86400u, GW_TOK_RENEW, &idx));
 
     um_token_t admin = token_of(V_TOKEN_ADMIN);
     TEST_ASSERT_EQUAL_INT(GW_TOK_OK, gw_um_token_check(&s, &admin, kid, now, GW_TOK_ADMIN, &idx));
@@ -373,6 +379,7 @@ TEST_CASE("um tokens: the authority fills the vector's token body and checks gen
     um_token_t older = token_of(V_TOKEN_OLDER_PW);
     TEST_ASSERT_EQUAL_INT(GW_TOK_OLD, gw_um_token_check(&s, &older, kid, now, GW_TOK_USE, &idx));
     TEST_ASSERT_EQUAL_INT(GW_TOK_OLD, gw_um_token_check(&s, &older, kid, now, GW_TOK_RENEW, &idx));
+    TEST_ASSERT_EQUAL_INT(GW_TOK_OLD, gw_um_token_check(&s, &older, kid, V_TOKEN_EXP + 86400u, GW_TOK_RENEW, &idx));
 
     um_token_t wrong = token_of(V_TOKEN_WRONG_KID);
     TEST_ASSERT_EQUAL_INT(GW_TOK_BAD, gw_um_token_check(&s, &wrong, kid, now, GW_TOK_USE, &idx));
@@ -385,6 +392,7 @@ TEST_CASE("um tokens: the authority fills the vector's token body and checks gen
     TEST_ASSERT_EQUAL_INT(GW_TOK_OLD, gw_um_token_check(&s, &user, kid, now, GW_TOK_ADMIN, &idx));
     TEST_ASSERT_EQUAL_INT(GW_UM_OK, gw_um_user_remove(&s, b2));
     TEST_ASSERT_EQUAL_INT(GW_TOK_NO_USER, gw_um_token_check(&s, &user, kid, now, GW_TOK_RENEW, &idx));
+    TEST_ASSERT_EQUAL_INT(GW_TOK_NO_USER, gw_um_token_check(&s, &user, kid, V_TOKEN_EXP + 86400u, GW_TOK_RENEW, &idx));
 
     TEST_ASSERT_EQUAL_STRING("bad_token", gw_tok_code(GW_TOK_BAD));
     TEST_ASSERT_EQUAL_STRING("expired", gw_tok_code(GW_TOK_EXPIRED));

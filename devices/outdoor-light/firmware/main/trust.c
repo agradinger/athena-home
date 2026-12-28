@@ -17,6 +17,7 @@
 #define DIR_B64_MAX (UM_DIR_MAX * 4 / 3 + 4)
 #define TOKEN_B64_MAX (UM_TOKEN_LEN * 4 / 3 + 4)
 #define KBOX_B64_MAX (UM_KBOX_LEN * 4 / 3 + 4)
+#define LOGIN_B64_MAX (UM_LOGIN_BOX_MAX * 4 / 3 + 4)
 
 static const char *TAG = "trust";
 
@@ -31,7 +32,9 @@ static uint8_t s_dir_raw[UM_DIR_MAX];  /* the stored directory */
 static size_t s_dir_len;
 static um_dir_hdr_t s_hdr;
 static um_dir_plain_t s_plain;
+static um_dir_plain_t s_plain_new; /* a directory being taken (dir_take_locked): static, not on the caller's stack */
 static um_time_t s_time;
+static um_grants_t s_grants;            /* the phones this light remembers (README "Grants") */
 /* work buffers, only used under s_lock */
 static uint8_t s_signed[UM_SIGNED_MAX];
 static uint8_t s_in[UM_DIR_MAX];
@@ -94,6 +97,41 @@ void trust_time_tick(void)
     unlock();
 }
 
+/* ---------------------------------------------------------------- grants (caller holds the lock) */
+
+static void grants_save_locked(const char *why)
+{
+    uint8_t blob[UM_GRANTS_BLOB_MAX];
+    const size_t n = um_grants_encode(&s_grants, blob, sizeof(blob));
+    const esp_err_t err = n > 0 ? settings_set_blob(SETTINGS_NS_UM, SETTINGS_KEY_UM_GRANTS, blob, n) : ESP_ERR_INVALID_SIZE;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "saving the grants (%s): %s", why, esp_err_to_name(err));
+    }
+}
+
+/* SHA-256(pk_phone)[0..16]. */
+static bool pkh_of(const uint8_t pk_phone[UM_PK_LEN], uint8_t pkh[UM_GRANT_PKH_LEN])
+{
+    uint8_t h[CRYPTO_SHA256_LEN];
+    if (crypto_sha256(pk_phone, UM_PK_LEN, h) != ESP_OK) {
+        return false;
+    }
+    memcpy(pkh, h, UM_GRANT_PKH_LEN);
+    return true;
+}
+
+/* A session of this phone and user opened the light: create or refresh its grant (written only when due). */
+static void grant_note_locked(const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN], uint32_t gen)
+{
+    const bool known = um_grant_find(&s_grants, pkh) >= 0;
+    if (um_grant_note(&s_grants, pkh, user, gen, now_locked())) {
+        grants_save_locked(known ? "refreshed" : "new");
+        if (!known) {
+            ESP_LOGI(TAG, "a phone is remembered now (%u grants)", (unsigned)s_grants.n);
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- helpers (caller holds the lock) */
 
 static bool b64_arg(const char *in, size_t max_chars, uint8_t *out, size_t out_size, size_t *out_len)
@@ -153,6 +191,7 @@ static void forget_locked(void)
     crypto_wipe(s_dir_raw, sizeof(s_dir_raw));
     crypto_wipe(&s_hdr, sizeof(s_hdr));
     crypto_wipe(&s_plain, sizeof(s_plain));
+    um_grants_init(&s_grants);
     s_dir_len = 0;
     s_state = TRUST_NONE;
 }
@@ -209,7 +248,17 @@ esp_err_t trust_init(void)
     }
     if (s_state == TRUST_TRUSTED) {
         time_raise_locked(s_hdr.issued);
-        ESP_LOGI(TAG, "trusted: directory seq %u, %u users", (unsigned)s_hdr.seq, (unsigned)s_plain.n_users);
+        uint8_t blob[UM_GRANTS_BLOB_MAX];
+        size_t g_len = sizeof(blob);
+        if (settings_get_blob(SETTINGS_NS_UM, SETTINGS_KEY_UM_GRANTS, blob, &g_len) == ESP_OK &&
+            !um_grants_decode(&s_grants, blob, g_len)) {
+            ESP_LOGW(TAG, "stored grants unreadable: none kept");
+        }
+        if (um_grants_prune(&s_grants, &s_plain) > 0) {
+            grants_save_locked("pruned");
+        }
+        ESP_LOGI(TAG, "trusted: directory seq %u, %u users, %u grants", (unsigned)s_hdr.seq,
+                 (unsigned)s_plain.n_users, (unsigned)s_grants.n);
     } else {
         ESP_LOGI(TAG, "pending: waiting for um.join");
     }
@@ -262,6 +311,8 @@ const char *trust_err_message(const char *code)
         { "expired", "The sign-in has expired. Please sign in again." },
         { "auth_required", "Please sign in again." },
         { "bad_request", "The request is not valid" },
+        { "wrong_password", "No user has this password" },
+        { "sign_in_required", TRUST_SIGN_IN_TEXT },
     };
     for (size_t i = 0; i < sizeof(s_texts) / sizeof(s_texts[0]); i++) {
         if (strcmp(s_texts[i].code, code) == 0) {
@@ -347,22 +398,26 @@ static const char *dir_take_locked(const uint8_t *raw, size_t len, const um_dir_
         ESP_LOGE(TAG, "signature check: %s", esp_err_to_name(verr));
         return "internal";
     }
-    um_dir_plain_t plain;
-    if (!dir_open_locked(key, h, v, &plain)) {
+    if (!dir_open_locked(key, h, v, &s_plain_new)) {
         return bad_key_code;
     }
     esp_err_t err = settings_set_blob(SETTINGS_NS_UM, SETTINGS_KEY_UM_DIR, raw, len);
     if (err != ESP_OK) {
-        crypto_wipe(&plain, sizeof(plain));
+        crypto_wipe(&s_plain_new, sizeof(s_plain_new));
         ESP_LOGE(TAG, "saving the directory: %s", esp_err_to_name(err));
         return "internal";
     }
     memcpy(s_dir_raw, raw, len);
     s_dir_len = len;
     s_hdr = *h;
-    s_plain = plain;
-    crypto_wipe(&plain, sizeof(plain));
+    s_plain = s_plain_new;
+    crypto_wipe(&s_plain_new, sizeof(s_plain_new));
     time_raise_locked(h->issued);
+    const size_t dropped = um_grants_prune(&s_grants, &s_plain); /* changed or removed users lose their grants */
+    if (dropped > 0) {
+        grants_save_locked("pruned");
+        ESP_LOGI(TAG, "%u grants dropped by the new directory", (unsigned)dropped);
+    }
     return NULL;
 }
 
@@ -486,9 +541,13 @@ const char *trust_op_join(const char *dir_b64, const char *kbox_b64, uint32_t *s
 
 const char *trust_token_start(const char *token_b64, const uint8_t pk_e[UM_PK_LEN], const uint8_t n_p[UM_NONCE_LEN],
                               uint8_t pk_de[UM_PK_LEN], uint8_t n_d[UM_NONCE_LEN], uint8_t k_p2d[UM_KEY_LEN],
-                              uint8_t k_d2p[UM_KEY_LEN], um_token_t *tok)
+                              uint8_t k_d2p[UM_KEY_LEN], um_token_t *tok, bool *by_grant, uint32_t *user_gen,
+                              uint8_t pkh[UM_GRANT_PKH_LEN])
 {
     memset(tok, 0, sizeof(*tok));
+    memset(pkh, 0, UM_GRANT_PKH_LEN);
+    *by_grant = false;
+    *user_gen = 0;
     if (s_lock == NULL) {
         return "internal";
     }
@@ -527,7 +586,13 @@ const char *trust_token_start(const char *token_b64, const uint8_t pk_e[UM_PK_LE
         return "internal";
     }
     time_raise_locked(tok->iat); /* a signed time */
-    const um_tok_check_t c = um_token_check(tok, s_kid, &s_plain, now_locked(), NULL);
+    if (!pkh_of(tok->pk_phone, pkh)) {
+        unlock();
+        memset(tok, 0, sizeof(*tok));
+        return "internal";
+    }
+    const um_tok_check_t c = um_token_admit(tok, s_kid, &s_plain, now_locked(), &s_grants, pkh, by_grant, user_gen,
+                                            NULL);
     if (c != UM_TOK_OK) {
         unlock();
         memset(tok, 0, sizeof(*tok));
@@ -566,6 +631,7 @@ const char *trust_token_start(const char *token_b64, const uint8_t pk_e[UM_PK_LE
     if (err == ESP_OK) {
         err = crypto_hkdf_sha256(ikm, sizeof(ikm), salt, sizeof(salt), UM_L_TOK_D2P, k_d2p);
     }
+    /* no grant yet: trust_grant_note() once the first sealed request proved pk_phone (a replayed token makes none) */
     unlock();
     crypto_wipe(z1, sizeof(z1));
     crypto_wipe(z2, sizeof(z2));
@@ -576,9 +642,175 @@ const char *trust_token_start(const char *token_b64, const uint8_t pk_e[UM_PK_LE
         crypto_wipe(k_p2d, UM_KEY_LEN);
         crypto_wipe(k_d2p, UM_KEY_LEN);
         memset(tok, 0, sizeof(*tok));
+        memset(pkh, 0, UM_GRANT_PKH_LEN);
+        *by_grant = false;
+        *user_gen = 0;
         return err == ESP_ERR_INVALID_ARG ? "bad_request" : "internal"; /* a pk_e that is no curve point */
     }
     return NULL;
+}
+
+/* ---------------------------------------------------------------- session.login */
+
+/* Open the login box with S_d into pk_phone and password (a C string). Caller holds the lock. */
+static const char *login_open_locked(const uint8_t pk_e[UM_PK_LEN], const uint8_t n_p[UM_NONCE_LEN],
+                                     const char *box_b64, uint8_t box_hash[UM_HASH_LEN],
+                                     uint8_t pk_phone[UM_PK_LEN], char password[UM_PW_MAX + 1])
+{
+    uint8_t raw[UM_LOGIN_BOX_MAX];
+    size_t raw_len = 0;
+    const uint8_t *iv = NULL;
+    const uint8_t *ct = NULL;
+    size_t ct_len = 0;
+    if (!um_pk_format_ok(pk_e, UM_PK_LEN) || !b64_arg(box_b64, LOGIN_B64_MAX, raw, sizeof(raw), &raw_len) ||
+        !um_login_box_split(raw, raw_len, &iv, &ct, &ct_len)) {
+        return "bad_request";
+    }
+    uint8_t z[CRYPTO_ECDH_LEN];
+    uint8_t k[UM_KEY_LEN];
+    uint8_t pt[UM_LOGIN_PT_MAX];
+    const char *e = NULL;
+    esp_err_t err = crypto_ecdh_shared(&s_sd, pk_e, z);
+    if (err != ESP_OK) {
+        e = err == ESP_ERR_INVALID_ARG ? "bad_request" : "internal"; /* a pk_e that is no curve point */
+    } else if (crypto_hkdf_sha256(z, sizeof(z), n_p, UM_NONCE_LEN, UM_L_LOGIN, k) != ESP_OK ||
+               crypto_sha256(raw, raw_len, box_hash) != ESP_OK) {
+        e = "internal";
+    } else if (ct_len - UM_TAG_LEN > sizeof(pt) ||
+               crypto_gcm_open(k, iv, (const uint8_t *)UM_L_LOGIN_AAD, strlen(UM_L_LOGIN_AAD), ct, ct_len, pt,
+                               sizeof(pt)) != ESP_OK) {
+        e = "bad_box"; /* not sealed to this light: nothing is checked, nothing counted */
+    } else {
+        const uint8_t *pw = NULL;
+        size_t pw_len = 0;
+        if (!um_login_pt_parse(pt, ct_len - UM_TAG_LEN, pk_phone, &pw, &pw_len)) {
+            e = "bad_request";
+        } else {
+            memcpy(password, pw, pw_len);
+            password[pw_len] = '\0';
+        }
+    }
+    crypto_wipe(z, sizeof(z));
+    crypto_wipe(k, sizeof(k));
+    crypto_wipe(pt, sizeof(pt));
+    crypto_wipe(raw, sizeof(raw));
+    return e;
+}
+
+const char *trust_login_start(const uint8_t pk_e[UM_PK_LEN], const uint8_t n_p[UM_NONCE_LEN], const char *box_b64,
+                              uint8_t pk_de[UM_PK_LEN], uint8_t n_d[UM_NONCE_LEN], uint8_t k_p2d[UM_KEY_LEN],
+                              uint8_t k_d2p[UM_KEY_LEN], uint8_t user[UM_ID_LEN], uint32_t *gen, uint8_t *role,
+                              uint32_t *retry_s, uint8_t pkh[UM_GRANT_PKH_LEN])
+{
+    memset(user, 0, UM_ID_LEN);
+    memset(pkh, 0, UM_GRANT_PKH_LEN);
+    *gen = 0;
+    *role = 0;
+    *retry_s = 0;
+    if (s_lock == NULL) {
+        return "internal";
+    }
+    uint8_t box_hash[UM_HASH_LEN];
+    uint8_t pk_phone[UM_PK_LEN];
+    char password[UM_PW_MAX + 1];
+    lock();
+    const char *e = s_state == TRUST_NONE      ? "not_trusted"
+                    : s_state == TRUST_PENDING ? "not_joined"
+                                               : login_open_locked(pk_e, n_p, box_b64, box_hash, pk_phone, password);
+    unlock();
+    if (e != NULL) {
+        crypto_wipe(password, sizeof(password));
+        return e;
+    }
+    /* the directory check takes the lock itself (trust_dir_copy) and runs one PBKDF2 */
+    auth_um_user_t u;
+    const auth_result_t res = auth_um_check(password, &u, retry_s);
+    crypto_wipe(password, sizeof(password));
+    switch (res) {
+    case AUTH_OK:
+        break;
+    case AUTH_ERR_WRONG:
+        crypto_wipe(&u, sizeof(u));
+        return "wrong_password";
+    case AUTH_ERR_LOCKED:
+        crypto_wipe(&u, sizeof(u));
+        return "locked";
+    case AUTH_ERR_INVALID:
+        crypto_wipe(&u, sizeof(u));
+        return "bad_request";
+    default:
+        crypto_wipe(&u, sizeof(u));
+        return "internal";
+    }
+
+    crypto_ecdh_key_t ed = { 0 };
+    uint8_t z1[CRYPTO_ECDH_LEN];
+    uint8_t z2[CRYPTO_ECDH_LEN];
+    uint8_t z3[CRYPTO_ECDH_LEN];
+    uint8_t ikm[UM_LOGIN_IKM_LEN];
+    uint8_t salt[UM_LOGIN_SALT_LEN];
+    lock();
+    esp_err_t err = s_state == TRUST_TRUSTED && um_user_current(&s_plain, u.id, u.gen) ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (err == ESP_OK) {
+        err = crypto_ecdh_generate(&ed, pk_de);
+    }
+    if (err == ESP_OK) {
+        err = crypto_ecdh_shared(&ed, pk_phone, z1); /* binds the phone's static key (proved by the first request) */
+    }
+    if (err == ESP_OK) {
+        err = crypto_ecdh_shared(&ed, pk_e, z2);
+    }
+    if (err == ESP_OK) {
+        err = crypto_ecdh_shared(&s_sd, pk_e, z3);
+    }
+    crypto_ecdh_destroy(&ed);
+    if (err == ESP_OK) {
+        err = crypto_random(n_d, UM_NONCE_LEN);
+    }
+    if (err == ESP_OK && !pkh_of(pk_phone, pkh)) {
+        err = ESP_FAIL;
+    }
+    if (err == ESP_OK) {
+        um_login_ikm(z1, z2, z3, ikm);
+        um_login_salt(n_p, n_d, box_hash, salt);
+        err = crypto_hkdf_sha256(ikm, sizeof(ikm), salt, sizeof(salt), UM_L_LOGIN_P2D, k_p2d);
+    }
+    if (err == ESP_OK) {
+        err = crypto_hkdf_sha256(ikm, sizeof(ikm), salt, sizeof(salt), UM_L_LOGIN_D2P, k_d2p);
+    }
+    /* no grant yet: trust_grant_note() once the first sealed request proved pk_phone */
+    unlock();
+    crypto_wipe(z1, sizeof(z1));
+    crypto_wipe(z2, sizeof(z2));
+    crypto_wipe(z3, sizeof(z3));
+    crypto_wipe(ikm, sizeof(ikm));
+    if (err != ESP_OK) {
+        crypto_wipe(k_p2d, UM_KEY_LEN);
+        crypto_wipe(k_d2p, UM_KEY_LEN);
+        crypto_wipe(&u, sizeof(u));
+        memset(pkh, 0, UM_GRANT_PKH_LEN);
+        if (err == ESP_ERR_INVALID_STATE) {
+            return "auth_required"; /* the directory changed meanwhile */
+        }
+        return err == ESP_ERR_INVALID_ARG ? "bad_request" : "internal"; /* a pk_phone that is no curve point */
+    }
+    memcpy(user, u.id, UM_ID_LEN);
+    *gen = u.gen;
+    *role = u.role;
+    crypto_wipe(&u, sizeof(u));
+    return NULL;
+}
+
+void trust_grant_note(const uint8_t pkh[UM_GRANT_PKH_LEN], const uint8_t user[UM_ID_LEN], uint32_t gen)
+{
+    if (s_lock == NULL || pkh == NULL || user == NULL) {
+        return;
+    }
+    lock();
+    if (s_state == TRUST_TRUSTED && um_user_current(&s_plain, user, gen)) {
+        grant_note_locked(pkh, user, gen); /* the light remembers this phone */
+    }
+    unlock();
 }
 
 cmd_role_t trust_token_role(const um_token_t *tok)
@@ -609,6 +841,22 @@ bool trust_user_current(const uint8_t id[UM_ID_LEN], uint32_t gen, uint8_t *role
     }
     unlock();
     return ok;
+}
+
+bool trust_user_info(const uint8_t id[UM_ID_LEN], char name[UM_NAME_MAX + 1], uint8_t *role)
+{
+    memset(name, 0, UM_NAME_MAX + 1);
+    if (s_lock == NULL || id == NULL || role == NULL) {
+        return false;
+    }
+    lock();
+    const int i = s_state == TRUST_TRUSTED ? um_dir_find_user(&s_plain, id) : -1;
+    if (i >= 0) {
+        memcpy(name, s_plain.users[i].name, UM_NAME_MAX + 1);
+        *role = s_plain.users[i].role;
+    }
+    unlock();
+    return i >= 0;
 }
 
 bool trust_dir_copy(um_dir_plain_t *dir, uint8_t salt[UM_SALT_LEN], uint32_t *iter)

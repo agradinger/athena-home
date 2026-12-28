@@ -21,13 +21,17 @@ export const L = {
   routeMsg: "athena-gw-route-v1\n",
   tokP2d: "OLP1 token p2d",
   tokD2p: "OLP1 token d2p",
+  login: "athena-light-login-v1",
+  loginP2d: "OLP1 login p2d",
+  loginD2p: "OLP1 login d2p",
+  loginAad: "session.login",
 };
 export const TOKEN_LEN = 167;
 export const TOKEN_BODY_LEN = 103;
 export const CERT_LEN = 148;
 export const CERT_BODY_LEN = 84;
 export const DIR_HDR_LEN = 51;
-export const DIR_MAX = 605;
+export const DIR_MAX = 869; // 8 users with 32-byte names, 8 gateways
 export const NONCE_LEN = 16;
 export const TOKEN_TTL_S = 90 * 24 * 3600;
 export const RENEW_BEFORE_S = 30 * 24 * 3600; // a token with less than 30 days left is renewed
@@ -192,6 +196,95 @@ export async function tokenKeys(privateKey, ePrivateKey, pkDe, pkD, nP, nD, toke
   return out;
 }
 
+/* session.login box (the light checks the password): K = HKDF(ECDH(e, pk_d), salt n_p, L.login), box = iv ||
+ * AES-GCM(K, iv, AAD L.loginAad, pk_phone || password). Returns the box bytes (the caller sends base64url). The
+ * password must be 1..128 bytes of UTF-8 without NUL. opts.iv: test vectors only. */
+export async function lightLoginBox(ePrivateKey, pkD, nP, pkPhone, password, opts = {}) {
+  const pw = utf8(String(password));
+  if (pw.length < 1 || pw.length > 128 || pw.includes(0)) {
+    wipe(pw);
+    throw new UmError("bad_request", "The password needs 1 to 128 characters.");
+  }
+  const Z = await sharedSecret(ePrivateKey, pkD);
+  const k = await hkdf(Z, nP, L.login);
+  wipe(Z);
+  const key = await aesKey(k, "encrypt");
+  wipe(k);
+  const iv = opts.iv || randomBytes(12);
+  const pt = concat(pkPhone, pw);
+  wipe(pw);
+  const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv, additionalData: utf8(L.loginAad), tagLength: 128 }, key, pt));
+  wipe(pt);
+  return concat(iv, ct);
+}
+
+/* session.login keys: IKM ECDH(phone, pk_de) || ECDH(e, pk_de) || ECDH(e, pk_d), salt n_p || n_d || SHA-256(box):
+ * bound to the account's static key (the first sealed request proves it, as for session.token).
+ * Returns {p2d, d2p} (raw 32 bytes each; the caller wipes them). */
+export async function loginKeys(privateKey, ePrivateKey, pkDe, pkD, nP, nD, box) {
+  const z1 = await sharedSecret(privateKey, pkDe);
+  const z2 = await sharedSecret(ePrivateKey, pkDe);
+  const z3 = await sharedSecret(ePrivateKey, pkD);
+  const ikm = concat(z1, z2, z3);
+  [z1, z2, z3].forEach(wipe);
+  const salt = concat(nP, nD, await sha256(box));
+  const out = { p2d: await hkdf(ikm, salt, L.loginP2d), d2p: await hkdf(ikm, salt, L.loginD2p) };
+  wipe(ikm);
+  return out;
+}
+
+/* ---------------------------------------------------------------- switching user at a light (session.login) */
+
+/* A pending account: switched to another user at a light (session.login), no token for that user yet. */
+export const isPending = (account) => !!account && account.token === null;
+
+/* A login session's sealed session.who {user, name, role} (lib/client.js startLoginSession; never the plain
+ * session.login reply): the account's own user gives null (nothing changes); another user switches the account to
+ * it: that user's id, name and role (from the light's directory), the token dropped (the old user signed out on this
+ * phone; the app schedules pending_drop for its paired admin lights), pk_um, kid, dir, seq, devices and the static
+ * key kept. Pure. */
+export function accountSwitch(account, reply) {
+  if (!account || !account.user || !reply || typeof reply.user !== "string" || reply.user === account.user.id) return null;
+  return { ...account, token: null, user: { id: reply.user, name: typeof reply.name === "string" ? reply.name : "", role: reply.role === "admin" ? "admin" : "user" } };
+}
+
+/* The one password the app ever keeps (app README "Switching user at a light"): the password of a pending account's
+ * user, in memory only (never IndexedDB), until the app closes or a token for that user arrives. Bound to the user. */
+export class PendingPassword {
+  constructor() {
+    this.user = null;
+    this.value = null;
+  }
+  set(user, password) {
+    this.user = typeof user === "string" ? user : null;
+    this.value = this.user && typeof password === "string" && password ? password : null;
+  }
+  get(user) {
+    return this.value !== null && user === this.user ? this.value : null;
+  }
+  clear() {
+    this.user = null;
+    this.value = null;
+  }
+}
+
+/* A pending account gets its token: um.login with the kept password and the account's own static key, against the
+ * pinned pk_um (um: the checked um of this gateway's hello; the gateway still needs the phone at -75 dBm, else
+ * too_far: try again later). Resolves with the account row: token and user (with its name) from the authority, the
+ * newest directory; pk_um, kid, devices and the key kept. */
+export async function finishPending(client, um, account, password) {
+  const acc = await signIn(client, um, password, { privateKey: account.key, pk: fromB64url(account.pk_phone) });
+  return accountAfter({ ...account, token: acc.token, user: acc.user }, { dir: acc.dir });
+}
+
+const tokenUser = (s) => {
+  try {
+    return parseToken(s).user;
+  } catch (e) {
+    return null;
+  }
+};
+
 /* Renew now? A token with less than RENEW_BEFORE_S left, or a gateway with a newer directory (gatewaySeq). */
 export function needsRenew(account, nowS, gatewaySeq = 0) {
   if (!account || typeof account.token !== "string") return false;
@@ -205,10 +298,13 @@ export function needsRenew(account, nowS, gatewaySeq = 0) {
 }
 
 /* The account row after a reply with token, user and/or dir (sign-in, renewal, a user op). Keeps the newest
- * directory only. Pure. */
+ * directory only. A token only of the account's own user and never into a pending account (a renewal of the old user
+ * that lands after a switch at a light changes nothing). Pure. */
 export function accountAfter(account, data) {
   const next = { ...account };
-  if (data && typeof data.token === "string") next.token = data.token;
+  if (data && typeof data.token === "string" && !isPending(account) && account.user && tokenUser(data.token) === account.user.id) {
+    next.token = data.token;
+  }
   if (data && data.user && typeof data.user.id === "string" && account.user && data.user.id === account.user.id) {
     next.user = { id: data.user.id, name: String(data.user.name || ""), role: data.user.role === "admin" ? "admin" : "user" };
   }
@@ -226,8 +322,10 @@ export function accountAfter(account, data) {
   return next;
 }
 
-/* The role of this phone on a trusted light opened with the token: the token's role. */
+/* The role of this phone on a trusted light opened with the token: the token's role (a pending account: its user's
+ * role from the light's answer). */
 export function tokenRole(account) {
+  if (isPending(account)) return account.user.role === "admin" ? "admin" : "user";
   try {
     return parseToken(account.token).role;
   } catch (e) {
@@ -403,18 +501,93 @@ export function tokenPassed(sess) {
   if (sess && sess.token) sess.renewed = false;
 }
 
-/* session.token with one renewal: start() refused as signed out → renew() → start() again. renewed: a renewal for this
- * light already happened (then the refusal is thrown). Resolves with {renewed}. */
-export async function tokenSessionOnce({ start, renew, renewed = false }) {
+/* Open a trusted light with the account (app README "When the app asks for the password"):
+ *   startToken()     session.token with the account's token (a light with a grant for this phone takes an expired one)
+ *   renew()          renew at the authority without a chooser: throws UmError "no_gateway" when none is in reach;
+ *                    a refusal (SIGNED_OUT_CODES) means the account is signed out
+ *   askPassword()    asks once ("Sign in at the light"); resolves with the password, or null (cancelled)
+ *   startLogin(pw)   session.login with it; resolves with the light's {user, name, role} of its sealed session.who
+ * renewed: a renewal for this light just happened (then a refusal stands: no second renewal, no prompt).
+ * pending: the account has no token (switched at a light): session.login at once, with password (the one kept in
+ * memory, PendingPassword) or else asked once.
+ * Resolves with {how: "token" | "renewed" | "login", login?: {user, name, role}, password?} (password only after a login:
+ * the caller keeps it only for a pending account); throws the refusal, the renewal's error, or UmError "cancelled". */
+export async function openTrusted({ startToken, renew, askPassword, startLogin, renewed = false, pending = false, password = null }) {
+  const login = async () => {
+    let pw = password;
+    if (!pw) {
+      pw = await askPassword();
+      if (pw === null || pw === undefined) throw new UmError("cancelled", "Not signed in at the light.");
+    }
+    return { how: "login", login: await startLogin(pw), password: pw };
+  };
+  if (pending) {
+    if (passwordPrompt({ signedIn: true, pending: true, password: !!password, where: "light" }) === "light") password = null;
+    return login();
+  }
   try {
-    await start();
-    return { renewed };
+    await startToken();
+    return { how: "token" };
   } catch (e) {
     if (renewed || !e || !SIGNED_OUT_CODES.has(e.code)) throw e;
   }
-  await renew();
-  await start();
-  return { renewed: true };
+  try {
+    await renew();
+  } catch (e) {
+    if (!e || e.code !== "no_gateway") throw e; // refused (signed out) or another failure: the caller says so
+    // the table's row: a refused token (no grant took it), no gateway in reach
+    if (passwordPrompt({ signedIn: true, lightRefused: true, gateway: false, grant: false }) !== "light") throw e;
+    password = null; // an account with a token never has a kept password
+    return login();
+  }
+  await startToken();
+  return { how: "renewed" };
+}
+
+/* When the app asks for the password (the table in the app README). state: {signedIn} the phone has an account;
+ * renew: the answer code of a renewal ("auth_required" etc., null: none or fine); lightRefused: a trusted light
+ * refused the token; gateway: a gateway of the user management is in reach; grant: the light took the token anyway;
+ * pending: the account has no token yet (switched at a light); password: its password is kept in memory; where:
+ * "light" (opening a light) or "gateway" (a gateway in reach).
+ * Returns "sign_in" (the Account card: first sign-in, after a sign-out, after a refused renewal, a pending account at a
+ * gateway after a restart), "light" (once: Sign in at the light, then session.login) or null (never asks: app start,
+ * silent renewal, a grant, a pending account with its kept password). */
+export function passwordPrompt({ signedIn, renew = null, lightRefused = false, gateway = false, grant = false, pending = false, password = false, where = "light" }) {
+  if (!signedIn) return "sign_in";
+  if (pending) return password ? null : where === "gateway" ? "sign_in" : "light";
+  if (renew && SIGNED_OUT_CODES.has(renew)) return "sign_in";
+  if (lightRefused && !grant && !gateway) return "light";
+  return null;
+}
+
+/* The home screen without and with an account: nothing works without one (Add a gateway, the gateway card, Set up
+ * users and Sign in only); direct pairing (Add a light) only for a signed-in admin with a token (a pending account
+ * opens lights, but adds none until its gateway sign-in). */
+export function homeGate(account) {
+  const signedIn = !!account && !!account.user;
+  return { lights: signedIn, addLight: signedIn && !isPending(account) && account.user.role === "admin" };
+}
+
+/* The lights rows of trusted lights of this kid lose their paired-phone fields (a trusted light has no paired phones;
+ * no DB version change). Returns the rows to write (copies without phone_id and key). */
+export function trustedRowsToClean(lights, account) {
+  if (!account || !Array.isArray(lights)) return [];
+  const devs = new Set((account.devices || []).map((d) => d.dev));
+  return lights
+    .filter((l) => l && devs.has(l.dev_id) && l.trusted && (l.phone_id !== undefined || l.key !== undefined))
+    .map((l) => {
+      const { phone_id, key, ...rest } = l;
+      return { ...rest, role: "user" };
+    });
+}
+
+/* Settings of older lights: the app never offers auth.elevate ("Become admin"): the role comes from the sign-in. */
+export function withoutElevate(settings) {
+  if (!settings || !Array.isArray(settings.groups)) return settings;
+  const groups = settings.groups
+    .map((g) => ({ ...g, items: Array.isArray(g.items) ? g.items.filter((it) => !it || it.op !== "auth.elevate") : g.items }))
+    .filter((g) => !Array.isArray(g.items) || g.items.length > 0);
+  return { ...settings, groups };
 }
 
 /* After a sign-out: auth.drop on a light that is not trusted, where this phone is a paired admin phone and the light is
@@ -473,7 +646,7 @@ export async function tryGateways(gateways, tryOne) {
 /* ---------------------------------------------------------------- texts */
 
 // The light's own too_far over a gateway's Bluetooth relay: the light measured the gateway, not the phone.
-export const RELAY_TOO_FAR = "The gateway is too far from the light. Move the gateway closer for setting it up.";
+export const RELAY_TOO_FAR = "The gateway is too far from the light. Move the gateway closer to the light while setting it up.";
 export const relayText = (e, overGateway) =>
   overGateway && e && e.code === "too_far" && e.source !== "gateway" ? RELAY_TOO_FAR : null;
 
@@ -495,6 +668,14 @@ export function accountItems(account) {
     return [
       { type: "info", id: "acct_info", op: "account.info" },
       { type: "form", id: "acct_sign_in", op: "account.sign_in", submit: "Sign in", inputs: [{ name: "password", label: "Password", kind: "password" }] },
+    ];
+  }
+  if (isPending(account)) {
+    // switched at a light, no token yet: Sign in near a gateway finishes it (the kept password does it by itself)
+    return [
+      { type: "info", id: "acct_info", op: "account.info" },
+      { type: "form", id: "acct_sign_in", op: "account.sign_in", submit: "Sign in", inputs: [{ name: "password", label: "Password", kind: "password" }] },
+      { type: "action", id: "acct_sign_out", op: "account.sign_out", label: "Sign out", confirm: "Sign out on this phone? To sign in again you need your password, near a gateway." },
     ];
   }
   return [
@@ -521,7 +702,7 @@ export function usersSettings(users, selfId) {
       u.role === "admin"
         ? { type: "action", id: "u" + i + "-role", op: "users.role." + i, label: "Make user", confirm: "Make " + u.name + " a user? They can then no longer manage users or lights." }
         : { type: "action", id: "u" + i + "-role", op: "users.role." + i, label: "Make admin" },
-      { type: "action", id: "u" + i + "-remove", op: "users.remove." + i, label: "Remove", confirm: "Remove " + u.name + "? Their password then stops working. Lights that no gateway reaches learn this later." },
+      { type: "action", id: "u" + i + "-remove", op: "users.remove." + i, label: "Remove", confirm: "Remove " + u.name + "? Their password then stops working. A light that no gateway reaches learns this only when another signed-in phone opens it." },
     ],
   }));
   groups.push({

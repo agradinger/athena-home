@@ -87,7 +87,7 @@ auth_result_t auth_login(const char *password, auth_role_t *role, char token[AUT
 auth_result_t auth_verify_admin_password(const char *password, uint32_t *retry_s);
 
 /**
- * Trusted light: look a password up in the user directory (app: auth.elevate). Shares the global, persisted lockout
+ * Trusted light: look a password up in the user directory (app: session.login). Shares the global, persisted lockout
  * with auth_login(). @return AUTH_OK (user filled), AUTH_ERR_WRONG, AUTH_ERR_LOCKED, AUTH_ERR_INVALID,
  * AUTH_ERR_NO_ADMIN (not trusted) or AUTH_ERR_INTERNAL
  */

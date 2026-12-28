@@ -24,7 +24,18 @@ import {
   retryIn,
   tokenPassed,
   tokenRefusal,
-  tokenSessionOnce,
+  openTrusted,
+  passwordPrompt,
+  homeGate,
+  trustedRowsToClean,
+  withoutElevate,
+  lightLoginBox,
+  loginKeys,
+  accountSwitch,
+  isPending,
+  PendingPassword,
+  finishPending,
+  accountItems,
   trustSteps,
   tryGateways,
   callBox,
@@ -67,6 +78,7 @@ test("labels are the firmware's", () => {
   for (const [k, v] of Object.entries({
     token: "token", dir: "dir", cert: "cert", boxP2g: "box_p2g", boxG2p: "box_g2p", callP2g: "call_p2g",
     callG2p: "call_g2p", route: "route", routeMsg: "route_msg", tokP2d: "tok_p2d", tokD2p: "tok_d2p",
+    login: "login", loginP2d: "login_p2d", loginD2p: "login_d2p", loginAad: "login_aad",
   })) {
     assert.equal(L[k], V.labels[v], k);
   }
@@ -195,6 +207,50 @@ test("session.token keys: the vector's p2d and d2p, and the light's first reply 
   assert.equal(b64url(fromB64url(v.reply.pk_de)), b64url(H(v.e_d.pk)));
 });
 
+test("session.login: the box is the vector's for the same e and iv; the keys are the light's; bad passwords throw", async () => {
+  const v = V.session_login;
+  const e = await ecdhKey(v.e);
+  const phonePk = H(v.pk_phone);
+  for (const c of [v.user, v.admin, v.wrong_password]) {
+    const box = await lightLoginBox(e.privateKey, H(v.pk_d), H(v.n_p), phonePk, c.password, { iv: fromB64url(c.box).subarray(0, 12) });
+    assert.equal(b64url(box), c.box, c.note || c.user);
+  }
+  assert.equal(b64url(fromB64url(v.args.pk_e)), b64url(e.pk));
+  const phone = await ecdhKey(V.keys.phone);
+  const k = await loginKeys(phone.privateKey, e.privateKey, H(v.e_d.pk), H(v.pk_d), H(v.n_p), H(v.n_d), fromB64url(v.args.box));
+  assert.equal(hex(k.p2d), v.k_p2d);
+  assert.equal(hex(k.d2p), v.k_d2p);
+  const other = await generateKeyPair(); // another static key: other keys (the light's first request check fails)
+  const k2 = await loginKeys(other.privateKey, e.privateKey, H(v.e_d.pk), H(v.pk_d), H(v.n_p), H(v.n_d), fromB64url(v.args.box));
+  assert.notEqual(hex(k2.p2d), v.k_p2d);
+  for (const bad of ["", "x".repeat(129), "a\u0000b"]) {
+    await assert.rejects(lightLoginBox(e.privateKey, H(v.pk_d), H(v.n_p), phonePk, bad), (x) => x.code === "bad_request");
+  }
+  const box = await lightLoginBox(e.privateKey, H(v.pk_d), H(v.n_p), phonePk, "x".repeat(128));
+  assert.equal(box.length, 12 + 65 + 128 + 16, "the longest box (221 bytes)");
+});
+
+test("accountAfter: a renewal of X that lands after the switch to Y takes no token and keeps Y", () => {
+  const tokX = V.token.cases.find((c) => c.name === "admin token").token; // user a1a1…
+  const tokY = V.token.cases.find((c) => c.name === "user token").token; // user b2b2…
+  const dir5 = V.directory.cases.find((c) => c.name === "directory");
+  const x = { kid: V.keys.um.kid, seq: 0, token: tokX, user: { id: "a1a1a1a1a1a1a1a1", name: "Admin", role: "admin" } };
+  const reply = { token: tokX, user: { id: "a1a1a1a1a1a1a1a1", name: "Admin", role: "admin" }, dir: dir5.dir };
+  // switched to Y at a light: pending
+  const y = accountSwitch(x, { user: "b2b2b2b2b2b2b2b2", name: "User (test)", role: "user" });
+  const p = accountAfter(y, reply);
+  assert.equal(p.token, null, "never a token into a pending account");
+  assert.ok(isPending(p));
+  assert.deepEqual(p.user, y.user);
+  // Y with a token already: X's token stays out
+  const yt = { ...y, token: tokY };
+  const q = accountAfter(yt, reply);
+  assert.equal(q.token, tokY);
+  assert.deepEqual(q.user, y.user);
+  // the account's own user: taken
+  assert.equal(accountAfter({ ...x, token: V.token.cases.find((c) => c.name === "old gen").token, user: y.user }, { token: tokY }).token, tokY);
+});
+
 test("needsRenew: under 30 days left, a newer gateway directory, or an unreadable token", () => {
   const tok = V.token.cases.find((c) => c.name === "user token");
   const exp = tok.fields.exp;
@@ -212,12 +268,15 @@ test("accountAfter keeps the newest directory of our kid and our own user only",
   const dir5 = V.directory.cases.find((c) => c.name === "directory");
   const lower = V.directory.cases.find((c) => c.name === "lower seq");
   const wrong = V.directory.cases.find((c) => c.name === "wrong kid");
-  const acc = { kid: V.keys.um.kid, seq: 0, token: "t0", user: { id: "b2b2b2b2b2b2b2b2", name: "B", role: "user" } };
-  let a = accountAfter(acc, { token: "t1", dir: dir5.dir, user: { id: "b2b2b2b2b2b2b2b2", name: "Bee", role: "admin" } });
-  assert.equal(a.token, "t1");
+  const t0 = V.token.cases.find((c) => c.name === "old gen").token;
+  const t1 = V.token.cases.find((c) => c.name === "user token").token;
+  const acc = { kid: V.keys.um.kid, seq: 0, token: t0, user: { id: "b2b2b2b2b2b2b2b2", name: "B", role: "user" } };
+  let a = accountAfter(acc, { token: t1, dir: dir5.dir, user: { id: "b2b2b2b2b2b2b2b2", name: "Bee", role: "admin" } });
+  assert.equal(a.token, t1);
   assert.equal(a.seq, dir5.seq);
   assert.deepEqual(a.user, { id: "b2b2b2b2b2b2b2b2", name: "Bee", role: "admin" });
-  assert.equal(acc.token, "t0", "pure");
+  assert.equal(acc.token, t0, "pure");
+  assert.equal(accountAfter(acc, { token: "garbage" }).token, t0, "no token: kept");
   assert.ok(lower.seq < dir5.seq);
   assert.equal(accountAfter(a, { dir: lower.dir }).seq, dir5.seq);
   assert.equal(accountAfter(a, { dir: wrong.dir }).dir, dir5.dir);
@@ -388,28 +447,185 @@ test("tokenRefusal: a token session renews once on a sign-in refusal, then asks 
   assert.equal(tokenRefusal({ token: true }, null), null);
 });
 
-test("tokenSessionOnce: start, on a refusal renew once and start again; a second refusal or a refused renewal throws", async () => {
+// openTrusted with fakes: answers for startToken, the renewal's outcome, the password the prompt gives.
+async function runOpen({ token = [null], renew = null, password = "pw", login = null, renewed = false }) {
   const refuse = (code) => Object.assign(new Error(code), { code });
-  const run = async (answers, renewed = false, renewFails = null) => {
+  const log = [];
+  let n = 0;
+  try {
+    const r = await openTrusted({
+      startToken: async () => { log.push("token"); const a = token[n++]; if (a) throw refuse(a); },
+      renew: async () => { log.push("renew"); if (renew) throw renew === "no_gateway" ? new UmError("no_gateway") : refuse(renew); },
+      askPassword: async () => { log.push("ask"); return password; },
+      startLogin: async (pw) => { log.push("login:" + pw); if (login) throw refuse(login); },
+      renewed,
+    });
+    return { log, r: r.how };
+  } catch (e) {
+    return { log, error: e.code };
+  }
+}
+
+test("openTrusted: the token first; a refusal renews quietly; no gateway asks once and signs in at the light", async () => {
+  assert.deepEqual(await runOpen({}), { log: ["token"], r: "token" }, "a valid token, or an expired one with a grant");
+  assert.deepEqual(await runOpen({ token: ["expired", null] }), { log: ["token", "renew", "token"], r: "renewed" }, "expired, gateway in reach");
+  assert.deepEqual(await runOpen({ token: ["auth_required", null] }), { log: ["token", "renew", "token"], r: "renewed" });
+  assert.deepEqual(await runOpen({ token: ["expired"], renew: "no_gateway" }), { log: ["token", "renew", "ask", "login:pw"], r: "login" },
+    "refused, no gateway, no grant: asks once");
+  assert.deepEqual(await runOpen({ token: ["expired"], renew: "no_gateway", login: "wrong_password" }),
+    { log: ["token", "renew", "ask", "login:pw"], error: "wrong_password" }, "asks once, never twice");
+  assert.deepEqual(await runOpen({ token: ["expired"], renew: "no_gateway", password: null }), { log: ["token", "renew", "ask"], error: "cancelled" });
+  assert.deepEqual(await runOpen({ token: ["expired"], renew: "auth_required" }), { log: ["token", "renew"], error: "auth_required" },
+    "renewal refused: signed out, no light prompt");
+  assert.deepEqual(await runOpen({ token: ["expired"], renew: "timeout" }), { log: ["token", "renew"], error: "timeout" });
+  assert.deepEqual(await runOpen({ token: ["bad_token", "auth_required"] }), { log: ["token", "renew", "token"], error: "auth_required" },
+    "renewed, still refused: no second renewal, no prompt");
+  assert.deepEqual(await runOpen({ token: ["auth_required"], renewed: true }), { log: ["token"], error: "auth_required" });
+  assert.deepEqual(await runOpen({ token: ["timeout"] }), { log: ["token"], error: "timeout" }, "not a refusal: nothing else");
+});
+
+test("passwordPrompt: every row of the app README table, and every case that never asks", () => {
+  // asks at Sign in
+  assert.equal(passwordPrompt({ signedIn: false }), "sign_in", "first sign-in, and after a sign-out");
+  assert.equal(passwordPrompt({ signedIn: true, renew: "auth_required" }), "sign_in", "renewal refused");
+  assert.equal(passwordPrompt({ signedIn: true, renew: "bad_token" }), "sign_in");
+  assert.equal(passwordPrompt({ signedIn: true, renew: "expired" }), "sign_in");
+  // asks at the light
+  assert.equal(passwordPrompt({ signedIn: true, lightRefused: true, gateway: false, grant: false }), "light");
+  // never
+  assert.equal(passwordPrompt({ signedIn: true }), null, "app start");
+  assert.equal(passwordPrompt({ signedIn: true, renew: null }), null, "a quiet renewal that worked");
+  assert.equal(passwordPrompt({ signedIn: true, renew: "timeout" }), null, "renewal failed for another reason");
+  assert.equal(passwordPrompt({ signedIn: true, renew: "no_gateway" }), null, "no gateway for a renewal");
+  assert.equal(passwordPrompt({ signedIn: true, lightRefused: true, gateway: true }), null, "expired token, gateway in reach: renew");
+  assert.equal(passwordPrompt({ signedIn: true, lightRefused: false, grant: true }), null, "expired token, grant");
+  assert.equal(passwordPrompt({ signedIn: true, lightRefused: true, grant: true }), null);
+});
+
+test("homeGate: nothing without an account; Add a light only for an admin", () => {
+  assert.deepEqual(homeGate(null), { lights: false, addLight: false });
+  assert.deepEqual(homeGate({ token: "t" }), { lights: false, addLight: false });
+  assert.deepEqual(homeGate({ user: { id: "b2", role: "user" } }), { lights: true, addLight: false });
+  assert.deepEqual(homeGate({ user: { id: "a1", role: "admin" } }), { lights: true, addLight: true });
+});
+
+test("trustedRowsToClean: trusted lights of this kid lose phone_id and key; others stay", () => {
+  const acc = { kid: "k1", devices: [{ dev: "aaa" }, { dev: "bbb" }] };
+  const rows = [
+    { dev_id: "aaa", name: "A", trusted: true, phone_id: "p", key: "K", role: "admin" },
+    { dev_id: "bbb", name: "B", trusted: true },
+    { dev_id: "ccc", name: "C", trusted: true, phone_id: "p", key: "K" },
+    { dev_id: "bbb", name: "B2", trusted: false, phone_id: "p", key: "K" },
+  ];
+  const out = trustedRowsToClean(rows, acc);
+  assert.deepEqual(out, [{ dev_id: "aaa", name: "A", trusted: true, role: "user" }]);
+  assert.equal(rows[0].key, "K", "pure");
+  assert.deepEqual(trustedRowsToClean(rows, null), []);
+  assert.deepEqual(trustedRowsToClean(null, acc), []);
+});
+
+test("withoutElevate: auth.elevate items and groups left empty go; the rest stays", () => {
+  const s = { groups: [
+    { name: "Light", items: [{ key: "x", op: "settings.set" }] },
+    { name: "Become admin", items: [{ key: "pw", op: "auth.elevate" }] },
+    { name: "Mixed", items: [{ key: "a", op: "auth.elevate" }, { key: "b", op: "settings.set" }] },
+  ] };
+  assert.deepEqual(withoutElevate(s).groups.map((g) => [g.name, g.items.map((i) => i.key)]), [["Light", ["x"]], ["Mixed", ["b"]]]);
+  assert.equal(s.groups.length, 3, "pure");
+  assert.equal(withoutElevate(null), null);
+});
+
+test("switching user at a light: another user's password makes the account that user, pending, everything else kept", () => {
+  const acc = { token: "tX", user: { id: "a1a1a1a1a1a1a1a1", name: "Admin (test)", role: "admin" }, key: "K", pk_phone: "pk", pk_um: "pkum", kid: "k1", dir: "d5", seq: 5, devices: [{ dev: "aaa" }] };
+  assert.equal(accountSwitch(acc, { user: "a1a1a1a1a1a1a1a1", role: "admin" }), null, "the same user: nothing changes");
+  const y = accountSwitch(acc, { user: "b2b2b2b2b2b2b2b2", name: "User (test)", role: "user" });
+  assert.deepEqual(y, { ...acc, token: null, user: { id: "b2b2b2b2b2b2b2b2", name: "User (test)", role: "user" } });
+  assert.equal(acc.token, "tX", "pure");
+  assert.ok(isPending(y) && !isPending(acc) && !isPending(null));
+  assert.equal(tokenRole(y), "user", "a pending account's role comes from the light's answer");
+  assert.equal(tokenRole(accountSwitch(acc, { user: "c3c3c3c3c3c3c3c3", role: "admin" })), "admin");
+  assert.equal(needsRenew(y, 0, 99), false, "no token: nothing to renew");
+  assert.deepEqual(homeGate(y), { lights: true, addLight: false }, "a pending admin adds no lights");
+  assert.deepEqual(homeGate(accountSwitch(acc, { user: "c3c3c3c3c3c3c3c3", role: "admin" })), { lights: true, addLight: false });
+  assert.deepEqual(accountItems(y).map((i) => i.id), ["acct_info", "acct_sign_in", "acct_sign_out"], "finish with Sign in; no users, no password change");
+  assert.equal(accountSwitch(y, { user: "b2b2b2b2b2b2b2b2", role: "user" }), null, "pending, the same user again: unchanged");
+});
+
+test("PendingPassword: one password, for its user only, in memory; cleared", () => {
+  const m = new PendingPassword();
+  assert.equal(m.get("b2"), null);
+  m.set("b2", "pw");
+  assert.equal(m.get("b2"), "pw");
+  assert.equal(m.get("a1"), null, "another user never gets it");
+  m.set("c3", "pw2");
+  assert.equal(m.get("b2"), null);
+  m.set("c3", "");
+  assert.equal(m.get("c3"), null);
+  m.set("b2", "pw");
+  m.clear();
+  assert.equal(m.get("b2"), null);
+  assert.equal(JSON.stringify(new PendingPassword()), JSON.stringify({ user: null, value: null }));
+});
+
+test("openTrusted, pending: session.login at once with the kept password (no prompt); after a restart asked once", async () => {
+  const run = async (password, asked = "typed") => {
     const log = [];
-    let n = 0;
-    try {
-      const r = await tokenSessionOnce({
-        start: async () => { log.push("start"); const a = answers[n++]; if (a) throw refuse(a); },
-        renew: async () => { log.push("renew"); if (renewFails) throw refuse(renewFails); },
-        renewed,
-      });
-      return { log, r };
-    } catch (e) {
-      return { log, error: e.code };
-    }
+    const r = await openTrusted({
+      startToken: async () => { log.push("token"); },
+      renew: async () => { log.push("renew"); },
+      askPassword: async () => { log.push("ask"); return asked; },
+      startLogin: async (pw) => { log.push("login:" + pw); return { user: "b2b2b2b2b2b2b2b2", role: "user" }; },
+      pending: true,
+      password,
+    }).catch((e) => ({ error: e.code }));
+    return { log, r };
   };
-  assert.deepEqual(await run([null]), { log: ["start"], r: { renewed: false } });
-  assert.deepEqual(await run(["auth_required", null]), { log: ["start", "renew", "start"], r: { renewed: true } });
-  assert.deepEqual(await run(["bad_token", "auth_required"]), { log: ["start", "renew", "start"], error: "auth_required" });
-  assert.deepEqual(await run(["expired"], false, "bad_token"), { log: ["start", "renew"], error: "bad_token" });
-  assert.deepEqual(await run(["auth_required"], true), { log: ["start"], error: "auth_required" }, "renewed already: no second renewal");
-  assert.deepEqual(await run(["timeout"]), { log: ["start"], error: "timeout" }, "not a refusal: no renewal");
+  const kept = await run("kept");
+  assert.deepEqual(kept.log, ["login:kept"], "another light: the kept password, no token, no renewal, no prompt");
+  assert.deepEqual(kept.r, { how: "login", login: { user: "b2b2b2b2b2b2b2b2", role: "user" }, password: "kept" });
+  const restart = await run(null);
+  assert.deepEqual(restart.log, ["ask", "login:typed"], "after a restart: asked once");
+  assert.equal(restart.r.password, "typed", "the caller keeps it again for the pending user");
+  assert.deepEqual((await run(null, null)).r, { error: "cancelled" });
+  // with a token, a login of another user hands the light's answer back (the caller switches)
+  const r = await openTrusted({
+    startToken: async () => { throw Object.assign(new Error("expired"), { code: "expired" }); },
+    renew: async () => { throw new UmError("no_gateway"); },
+    askPassword: async () => "other",
+    startLogin: async () => ({ user: "c3c3c3c3c3c3c3c3", name: "Second user (test)", role: "admin" }),
+  });
+  assert.deepEqual(r, { how: "login", login: { user: "c3c3c3c3c3c3c3c3", name: "Second user (test)", role: "admin" }, password: "other" });
+  assert.deepEqual(accountSwitch({ user: { id: "b2b2b2b2b2b2b2b2" } }, r.login).user, { id: "c3c3c3c3c3c3c3c3", name: "Second user (test)", role: "admin" });
+});
+
+test("passwordPrompt: a pending account never asks while its password is kept; after a restart at a light or a gateway", () => {
+  assert.equal(passwordPrompt({ signedIn: true, pending: true, password: true, where: "light" }), null);
+  assert.equal(passwordPrompt({ signedIn: true, pending: true, password: true, where: "gateway" }), null, "silent um.login");
+  assert.equal(passwordPrompt({ signedIn: true, pending: true, password: false, where: "light" }), "light");
+  assert.equal(passwordPrompt({ signedIn: true, pending: true, password: false, where: "gateway" }), "sign_in");
+});
+
+test("finishPending: um.login with the kept password and the account's own key against the pinned pk_um; token and name", async () => {
+  const um = await UM();
+  const tok = V.token.cases.find((c) => c.name === "user token");
+  const dir = V.directory.cases.find((c) => c.name === "directory");
+  const phone = await ecdhKey(V.keys.phone);
+  const user = { id: tok.fields.user, name: "User (test)", role: "user" };
+  const { client, seen } = await fakeAuthority(async () => ({ token: tok.token, user, dir: dir.dir }));
+  const pending = { token: null, user: { id: tok.fields.user, name: "", role: "user" }, key: phone.privateKey, pk_phone: b64url(phone.pk),
+    pk_um: um.pk_um, kid: V.keys.um.kid, dir: "", seq: 0, devices: [{ dev: "aaa", name: "A", pk_d: "p" }] };
+  const acc = await finishPending(client, um, pending, "test user password");
+  assert.deepEqual(seen[0].obj, { password: "test user password", pk_phone: b64url(phone.pk) }, "the account's own static key");
+  assert.equal(acc.token, tok.token);
+  assert.deepEqual(acc.user, user, "the name comes from the authority");
+  assert.equal(acc.key, phone.privateKey);
+  assert.equal(acc.pk_um, um.pk_um);
+  assert.deepEqual(acc.devices, pending.devices);
+  assert.equal(acc.seq, dir.seq);
+  assert.ok(!isPending(acc));
+  assert.ok(!JSON.stringify({ ...acc, key: null }).includes("test user password"), "no password in the account");
+  const tooFar = await fakeAuthority(async () => { throw new UmError("too_far", "Hold the phone closer to the gateway to sign in."); });
+  await assert.rejects(finishPending(tooFar.client, um, pending, "pw"), (e) => e.code === "too_far");
 });
 
 test("dropPending: auth.drop on a pending, untrusted admin light; last_admin reported once; other errors stay pending", async () => {

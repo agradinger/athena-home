@@ -91,13 +91,14 @@ function mount(role, answers, extra = {}, confirmAnswer = true) {
   const box = doc.createElement("div");
   const light = fakeLight(answers);
   const events = { roles: [], restarts: 0, restartData: [], forgets: [] };
-  const ui = OLUI.renderSettings(box, SETTINGS, {
+  const { settings = SETTINGS, ...opts } = extra;
+  const ui = OLUI.renderSettings(box, settings, {
     role,
     request: light.request,
     onRole: (r) => events.roles.push(r),
     onRestart: (data) => { events.restarts++; events.restartData.push(data); },
     onForget: (data) => events.forgets.push(data),
-    ...extra,
+    ...opts,
   });
   return { OLUI, doc, box, ui, light, events };
 }
@@ -114,7 +115,7 @@ test("settings_schema.json is valid, under 3.5 KB, and every op exists with a fi
   const groups = OLUI.validateSettings(SETTINGS);
   assert.deepEqual(groups.map((g) => g.id + ":" + g.role), [
     "wifi:admin", "name:admin", "phones:admin", "admin:admin", "user_pw:admin", "matrix:admin", "diag:admin",
-    "reset:admin", "elevate:user",
+    "reset:admin",
   ]);
   assert.deepEqual(groups.flatMap((g) => g.items.map((i) => i.type + ":" + i.id)), [
     "info:wifi", "form:wifi_set", "action:wifi_forget",
@@ -125,7 +126,6 @@ test("settings_schema.json is valid, under 3.5 KB, and every op exists with a fi
     "action:matrix",
     "action:diag", "action:log",
     "action:reset_accounts",
-    "form:elevate",
   ]);
   // what changes the name, forgets phones or erases accounts asks first
   const items = Object.fromEntries(groups.flatMap((g) => g.items.map((i) => [i.id, i])));
@@ -172,14 +172,14 @@ test("settings checks reject malformed items and skip unknown types", () => {
 
 /* ---- rendering */
 
-test("role filter: admin phones see every admin group, user phones only Become admin", async () => {
+test("role filter: admin phones see every admin group, user phones none (no Become admin)", async () => {
   const admin = mount("admin", { "wifi.get": { text: "Connected to Home (192.168.1.5)." } });
   assert.deepEqual([...admin.ui.groups()], ["wifi", "name", "phones", "admin", "user_pw", "matrix", "diag", "reset"]);
   assert.equal(admin.box.group("elevate"), null);
   await settle();
   assert.equal(admin.box.control("wifi").textContent, "Connected to Home (192.168.1.5).");
   const user = mount("user", {});
-  assert.deepEqual([...user.ui.groups()], ["elevate"]);
+  assert.deepEqual([...user.ui.groups()], []);
   assert.equal(user.box.control("wifi"), null);
   assert.equal(user.light.calls.length, 0, "a user phone does not call admin ops");
   assert.equal(mount("none", {}).box.children.length, 0);
@@ -307,7 +307,10 @@ test("action: asks first, shows the message; role and restart replies reach the 
   yes.box.control("pair_open").click();
   await settle();
   assert.equal(yes.events.restarts, 1);
-  const user = mount("user", { "auth.elevate": { role: "admin" } });
+  // a role reply (an older light's Become admin form; the app skips auth.elevate items, lib/um.js withoutElevate)
+  const OLDER = { settings: 1, groups: [{ id: "elevate", label: "Become admin", role: "user", items: [{ type: "form", id: "elevate", op: "auth.elevate",
+    submit: "Become admin", inputs: [{ name: "password", label: "Admin password", kind: "password" }] }] }] };
+  const user = mount("user", { "auth.elevate": { role: "admin" } }, { settings: OLDER });
   user.box.input("password").value = "pw";
   user.box.control("elevate").q((e) => e.dataset.submit === "elevate").click();
   await settle();
@@ -445,14 +448,15 @@ test("every new op of the settings is admin only in the light's op table", () =>
     assert.equal(OPS[op], "admin", op);
   }
   // the user management's plain ops: anyone may carry a directory; session.token and um.join check their own proofs
-  for (const op of ["session.token", "um.join", "um.directory"]) assert.equal(OPS[op], "none", op);
-  assert.equal(Object.keys(OPS).length, 39);
+  for (const op of ["session.token", "session.login", "um.join", "um.directory"]) assert.equal(OPS[op], "none", op);
+  assert.equal(OPS["session.who"], "user", "who a session is: sealed, any signed-in role");
+  assert.equal(Object.keys(OPS).length, 41);
 });
 
-test("no Sign out as admin any more: the app's sign-out sends auth.drop itself (pending_drop); Become admin stays", async () => {
+test("no Sign out as admin and no Become admin any more: the app's sign-out sends auth.drop itself (pending_drop)", async () => {
   const user = mount("user", {});
   assert.equal(user.box.control("admin_drop"), null);
-  assert.ok(user.box.control("elevate"));
+  assert.equal(user.box.control("elevate"), null, "the role comes from the sign-in");
   const admin = mount("admin", { "phones.get": { text: "" } });
   assert.equal(admin.box.control("admin_drop"), null);
   assert.equal(OPS["auth.drop"], "admin", "the op stays for the app");

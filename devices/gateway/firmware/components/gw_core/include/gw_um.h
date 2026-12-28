@@ -95,7 +95,8 @@ size_t gw_um_users_encode(const gw_um_users_t *s, uint8_t *out, size_t size);
 /** Rejects another version, a bad length, an invalid user or an id twice; s is then empty. */
 bool gw_um_users_decode(gw_um_users_t *s, const uint8_t *in, size_t len);
 
-/** The directory plaintext: every user (id, gen, role, verifier) and the given gateways (at most UM_GWS_MAX). */
+/** The directory plaintext: every user (id, gen, role, name cut to UM_NAME_MAX at a UTF-8 boundary, verifier) and
+ *  the given gateways (at most UM_GWS_MAX). */
 bool gw_um_dir_plain(const gw_um_users_t *s, const um_dir_gw_t *gws, size_t n_gws, um_dir_plain_t *out);
 
 /* ---------------------------------------------------------------- devices */
@@ -127,14 +128,14 @@ bool gw_um_devs_decode(gw_um_devs_t *s, const uint8_t *in, size_t len);
 
 typedef enum {
     GW_TOK_USE,   /**< any op of a current user: token.gen >= gen */
-    GW_TOK_RENEW, /**< renew: token.gen >= pw_gen */
+    GW_TOK_RENEW, /**< renew: token.gen >= pw_gen, at any age (an expired token renews too) */
     GW_TOK_ADMIN, /**< an admin op (also gateway.route auth): current and an admin now */
 } gw_tok_need_t;
 
 typedef enum {
     GW_TOK_OK = 0,
     GW_TOK_BAD,       /**< "bad_token": another kid (the signature is the caller's check) */
-    GW_TOK_EXPIRED,   /**< "expired": now >= exp */
+    GW_TOK_EXPIRED,   /**< "expired": now >= exp (never for GW_TOK_RENEW) */
     GW_TOK_NO_USER,   /**< "auth_required": the user is gone */
     GW_TOK_OLD,       /**< "auth_required": token.gen too old for this need */
     GW_TOK_FORBIDDEN, /**< "forbidden": not an admin */

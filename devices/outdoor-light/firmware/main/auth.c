@@ -1,5 +1,6 @@
 #include "auth.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -145,14 +146,20 @@ static auth_result_t new_session_locked(auth_role_t role, char token[AUTH_TOKEN_
  * a trusted light has no passwords of its own). */
 static void um_prune_locked(void)
 {
-    um_dir_plain_t dir;
+    um_dir_plain_t *dir = malloc(sizeof(*dir)); /* about 760 bytes: not on the stack (the main task has 3.5 KB) */
     uint8_t salt[UM_SALT_LEN];
     uint32_t iter = 0;
-    if (!trust_dir_copy(&dir, salt, &iter)) {
+    if (dir == NULL) {
+        ESP_LOGE(TAG, "out of memory (web login check)");
         return;
     }
-    const size_t gone = um_web_prune(&s_sess, &dir);
-    wipe(&dir, sizeof(dir));
+    if (!trust_dir_copy(dir, salt, &iter)) {
+        free(dir);
+        return;
+    }
+    const size_t gone = um_web_prune(&s_sess, dir);
+    wipe(dir, sizeof(*dir));
+    free(dir);
     if (gone > 0) {
         ESP_LOGI(TAG, "%u web logins ended by the user directory", (unsigned)gone);
         save_sessions_locked();
@@ -364,10 +371,14 @@ static auth_result_t um_password_check(const char *password, const char *what, a
         }
         return AUTH_ERR_LOCKED;
     }
-    um_dir_plain_t dir;
+    um_dir_plain_t *dir = malloc(sizeof(*dir)); /* about 760 bytes: not on the caller's stack */
     uint8_t salt[UM_SALT_LEN];
     uint32_t iter = 0;
-    if (!trust_dir_copy(&dir, salt, &iter)) {
+    if (dir == NULL) {
+        return AUTH_ERR_INTERNAL;
+    }
+    if (!trust_dir_copy(dir, salt, &iter)) {
+        free(dir);
         return AUTH_ERR_NO_ADMIN;
     }
     uint8_t ver[UM_VERIFIER_LEN];
@@ -376,16 +387,17 @@ static auth_result_t um_password_check(const char *password, const char *what, a
     if (err == ESP_OK) {
         int idx = -1;
         lock();
-        res = um_book_locked(&dir, ver, what, &idx, retry_s);
+        res = um_book_locked(dir, ver, what, &idx, retry_s);
         unlock();
         if (res == AUTH_OK) {
-            memcpy(user->id, dir.users[idx].id, UM_ID_LEN);
-            user->gen = dir.users[idx].gen;
-            user->role = dir.users[idx].role;
+            memcpy(user->id, dir->users[idx].id, UM_ID_LEN);
+            user->gen = dir->users[idx].gen;
+            user->role = dir->users[idx].role;
         }
     }
     wipe(ver, sizeof(ver));
-    wipe(&dir, sizeof(dir));
+    wipe(dir, sizeof(*dir));
+    free(dir);
     return res;
 }
 

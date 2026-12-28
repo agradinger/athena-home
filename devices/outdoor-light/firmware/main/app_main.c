@@ -42,6 +42,13 @@ static void log_heap(const char *when)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
+/* Once after init: how much of the main task's stack was never used (trust_init and auth_init parse the directory). */
+static void log_main_stack(void)
+{
+    ESP_LOGI(TAG, "main task stack after init: %u of %d bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             CONFIG_ESP_MAIN_TASK_STACK_SIZE);
+}
+
 static void log_nvs_stats(void)
 {
     nvs_stats_t st;
@@ -107,6 +114,16 @@ void app_main(void)
     err = phones_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "phones init: %s", esp_err_to_name(err));
+    }
+    if (trust_state() == TRUST_TRUSTED) {
+        /* a light trusted before phase 1b still has its phone table: a trusted light has no paired phones */
+        uint8_t phones = 0;
+        uint8_t admins = 0;
+        phones_count(&phones, &admins);
+        if (phones > 0) {
+            ESP_LOGI(TAG, "trusted light: %u paired phones deleted (%s)", (unsigned)phones,
+                     esp_err_to_name(phones_forget_all()));
+        }
     }
     err = pair_init();
     if (err != ESP_OK) {
@@ -202,4 +219,5 @@ void app_main(void)
     if (web_wait_running(pdMS_TO_TICKS(ROLLBACK_TIMEOUT_MS))) {
         log_heap(net_in_setup() ? "after setup server start" : "after HTTPS start");
     }
+    log_main_stack();
 }

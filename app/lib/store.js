@@ -1,5 +1,7 @@
 // IndexedDB store of paired lights:
-//   { dev_id, name, ble_id, phone_id, key: CryptoKey (HKDF, non-extractable), role }
+//   { dev_id, name, ble_id, phone_id, key: CryptoKey (HKDF, non-extractable), role, trusted? }
+// A trusted light (trusted: true) has no paired phones: its row may come without phone_id and key (app README
+// "Lights rows"; the same DB version).
 // The CryptoKey is stored as is (structured clone); its bytes never leave Web Crypto.
 // And of BLE gateways (DB_VERSION 3): { id, ble_id, name } by id, the gateway's own id from gateway.hello (its
 // Bluetooth address), so a new browser permission (a new ble_id) never adds a second entry. A gateway holds no keys,
@@ -8,7 +10,8 @@
 // DB_VERSION 4 adds the user management account (one row, id "me"): { id, token, user {id, name, role}, key
 // (the account's static ECDH key, a non-extractable CryptoKey), pk_phone (base64url), pk_um (the pinned key,
 // base64url), kid, dir (the newest directory, opaque), seq, devices [{dev, name, pk_d, ble_id?, fw?, fw_app?}] (the
-// device list of the user management, with what the app learnt of each light) } and pending_drop: { dev_id } of lights still to get
+// device list of the user management, with what the app learnt of each light; token null: a pending account, switched
+// to another user at a light, no token yet; its password is never stored) } and pending_drop: { dev_id } of lights still to get
 // auth.drop after a sign-out. Every version-3 row stays.
 
 const DB_NAME = "outdoor-light-app";
@@ -88,10 +91,14 @@ export const getLight = (devId) => run("readonly", (s) => s.get(devId));
 export const deleteLight = (devId) => run("readwrite", (s) => s.delete(devId));
 
 export function putLight(light) {
-  for (const k of ["dev_id", "name", "phone_id", "role"]) {
+  for (const k of ["dev_id", "name", "role"]) {
     if (typeof light[k] !== "string" || !light[k]) throw new TypeError("light." + k + " missing");
   }
-  if (!light.key || light.key.extractable !== false) throw new TypeError("light.key must be a non-extractable CryptoKey");
+  const keyless = light.trusted === true && light.phone_id === undefined && light.key === undefined;
+  if (!keyless) {
+    if (typeof light.phone_id !== "string" || !light.phone_id) throw new TypeError("light.phone_id missing");
+    if (!light.key || light.key.extractable !== false) throw new TypeError("light.key must be a non-extractable CryptoKey");
+  }
   return run("readwrite", (s) => s.put(light));
 }
 
@@ -167,9 +174,11 @@ export const getAccount = () => run("readonly", (s) => s.get(ME), ACCOUNT);
 export const deleteAccount = () => run("readwrite", (s) => s.delete(ME), ACCOUNT);
 
 export function putAccount(account) {
-  for (const k of ["token", "pk_phone", "pk_um", "kid"]) {
+  for (const k of ["pk_phone", "pk_um", "kid"]) {
     if (!account || typeof account[k] !== "string" || !account[k]) throw new TypeError("account." + k + " missing");
   }
+  // token null: a pending account (switched to another user at a light, no token for it yet; app README)
+  if (account.token !== null && (typeof account.token !== "string" || !account.token)) throw new TypeError("account.token missing");
   const u = account.user;
   if (!u || typeof u.id !== "string" || typeof u.name !== "string" || (u.role !== "admin" && u.role !== "user")) {
     throw new TypeError("account.user missing");

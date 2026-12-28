@@ -417,20 +417,23 @@ Every change of gen, role, verifier or the user list makes a new directory (seq 
 - `password_taken`: `user.add` or `user.set_password` with a password whose verifier equals another user's.
 - `last_admin`: removing or demoting the last admin.
 - A **token** counts (`um.call`, a light's `session.token`, `gateway.route` with `auth`) while it is not expired, its
-  user exists and token.gen ≥ user.gen. **Renewal** (`renew`) also works while token.gen ≥ pw_gen: after a role
-  change the app renews at once and gets the new role; after a password change the user signs in again.
+  user exists and token.gen ≥ user.gen. **Renewal** (`renew`) also works while token.gen ≥ pw_gen, and **at any
+  age**: an expired token renews too (signature, the user present, token.gen ≥ pw_gen, and the proof of `pk_phone`
+  by the `um.call` box). Revocation is by gen, not by age: after a role change the app renews at once and gets the
+  new role; after a password change or a removal `renew` answers `auth_required` and the user signs in again. The 90
+  days stay the offline limit of a light that has no grant for the phone (see the light's README, "Grants").
 - A caller changing **its own** password gets a fresh token in the reply: this phone stays signed in, every other
   phone of that user is signed out.
 
 ### `um.call`
 
-`{token, box}`: the authority checks the token (format, kid, signature: `bad_token`; expired by its clock:
-`expired`), opens the box (`bad_box`), reads `{op, args}` and checks the user per op (missing user or old gen:
-`auth_required`). The reply box holds `{ok: true, data}` or `{ok: false, error: {code, message}}`.
+`{token, box}`: the authority checks the token (format, kid, signature: `bad_token`), opens the box (`bad_box`), reads
+`{op, args}` and checks the user per op (missing user or old gen: `auth_required`; an expired token by its clock:
+`expired`, except for `renew`, which takes any age). The reply box holds `{ok: true, data}` or `{ok: false, error: {code, message}}`.
 
 | op | Role | args → data |
 | --- | --- | --- |
-| `renew` | any (token.gen ≥ pw_gen) | → `{token, user, dir}` |
+| `renew` | any (token.gen ≥ pw_gen, also an expired token) | → `{token, user, dir}` |
 | `user.list` | admin | → `{users: [{id, name, role}]}` |
 | `user.add` | admin | `{name, password, role}` → `{user, dir}`; `full`, `password_taken` |
 | `user.rename` | admin | `{id, name}` → `{user}` |
@@ -454,7 +457,7 @@ base64url without padding; `password` 1–128 bytes; `name` of a device 1–64 b
 | `bad_box` | a box that does not open, or whose plaintext is not the expected JSON |
 | `bad_token` | a token that does not parse, has another kid or a wrong signature |
 | `bad_mac` | `gateway.route` with `auth`: the `mac` does not check (the token itself is fine: try again, no new sign-in) |
-| `expired` | the token is expired |
+| `expired` | the token is expired (never for `renew`) |
 | `auth_required` | the token's user is gone or its gen is too old ("Please sign in again.") |
 | `forbidden` | the op needs an admin |
 | `wrong_password` | `um.login`: no user has this password |
@@ -491,10 +494,12 @@ the label followed by every byte before `sig`), ‖ concatenation. On the wire e
 - **verifier** = PBKDF2-HMAC-SHA256(password as UTF-8, global salt, iter, 32 bytes).
 - **Token ATK1** (167 bytes): ver u8 = 1 ‖ kid 8 ‖ user 8 ‖ gen u32 ‖ role u8 ‖ iat u32 ‖ exp u32 ‖ jti 8 ‖ pk_phone
   65 ‖ sig; label `athena-token-v1\n`. Valid only with exp > iat, exp − iat ≤ 90 days and a role of 1 or 3.
-- **Directory AUD1** (at most 605 bytes): ver u8 = 1 ‖ kid 8 ‖ seq u32 (≥ 1, only rises) ‖ issued u32 (Unix time) ‖
+- **Directory AUD1** (at most 869 bytes: 8 users with 32-byte names and 8 gateways; as base64url 1159 characters, inside
+  one 4096-byte message also with a token or a `k_dir_box`): ver u8 = 1 ‖ kid 8 ‖ seq u32 (≥ 1, only rises) ‖ issued u32 (Unix time) ‖
   salt 16 ‖ iter u32 (1..1000000) ‖ iv 12 ‖ ct_len u16 ‖ ct ‖ sig; label `athena-dir-v1\n`. ct = AES-256-GCM(`K_dir`,
   iv, AAD = the 51 header bytes before ct, plaintext) with the tag; plaintext = n_users u8 (1..8) ‖ n_users × (id 8 ‖
-  gen u32 ‖ role u8 ‖ verifier 32) ‖ n_gw u8 (0..8) ‖ n_gw × (gw_id 6 ‖ SHA-256(`idk`)[0..8]), nothing after, no id
+  gen u32 ‖ role u8 ‖ name_len u8 ‖ name (1..32 bytes of UTF-8, no control characters; the user's name, cut at a UTF-8
+  boundary) ‖ verifier 32) ‖ n_gw u8 (0..8) ‖ n_gw × (gw_id 6 ‖ SHA-256(`idk`)[0..8]), nothing after, no id
   twice. Anyone may carry it; only holders of `K_dir` (the authority, enrolled gateways, trusted lights) read the users.
 - **Certificate GWC1** (148 bytes): ver u8 = 1 ‖ kid 8 ‖ gw_id 6 (the gateway's Bluetooth address, `id`) ‖ pk 65 (its
   `idk`) ‖ iat u32 ‖ sig; label `athena-gwcert-v1\n`.

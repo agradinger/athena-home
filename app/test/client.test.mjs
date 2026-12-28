@@ -427,6 +427,105 @@ test("startTokenSession: session.token {token, pk_e, n_p}, keys of the vector, s
   assert.deepEqual(await c.channel.open(H(v.response.frame_hex)), JSON.parse(v.response.plaintext));
 });
 
+test("startLoginSession: session.login {pk_e, n_p, box} of the vector; the light (node:crypto) opens the box, then names the user sealed (session.who)", async () => {
+  const V = JSON.parse((await import("node:fs")).readFileSync(new URL("./vectors/um-v1.json", import.meta.url), "utf8"));
+  const v = V.session_login;
+  const H = (s) => new Uint8Array(Buffer.from(s, "hex"));
+  const e = { privateKey: await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", d: b(H(v.e.d)), x: b(H(v.e.pk).subarray(1, 33)), y: b(H(v.e.pk).subarray(33)) },
+    { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]), pk: H(v.e.pk) };
+  const kP2dV = Buffer.from(v.k_p2d, "hex");
+  const kD2pV = Buffer.from(v.k_d2p, "hex");
+  const nonce = (hdr) => Buffer.concat([Buffer.alloc(4), hdr.subarray(1, 9)]);
+  const openP2d = (frame) => {
+    const dd = createDecipheriv("aes-256-gcm", kP2dV, nonce(frame));
+    dd.setAAD(frame.subarray(0, 9));
+    dd.setAuthTag(frame.subarray(frame.length - 16));
+    return JSON.parse(Buffer.concat([dd.update(frame.subarray(9, frame.length - 16)), dd.final()]).toString("utf8"));
+  };
+  const sealD2p = (key, ctr, obj) => {
+    const hdr = Buffer.alloc(9);
+    hdr[0] = 2;
+    hdr.writeBigUInt64BE(BigInt(ctr), 1);
+    const ci = createCipheriv("aes-256-gcm", key, nonce(hdr));
+    ci.setAAD(hdr);
+    const ct = Buffer.concat([ci.update(Buffer.from(JSON.stringify(obj), "utf8")), ci.final()]);
+    return Buffer.concat([hdr, ct, ci.getAuthTag()]);
+  };
+  // fake light: answers session.login plain with `reply`, then session.who sealed with `who` (or as `whoHow` says)
+  let c;
+  const light = (reply, who, whoHow = "sealed") => {
+    const reasm = new Reassembler();
+    const seen = { login: null, who: null };
+    const send = (out) => queueMicrotask(() => { for (const q of fragment(new Uint8Array(out))) c.receivePacket(q); });
+    return { seen, write: async (p) => {
+      const msg = reasm.push(p);
+      if (!msg) return;
+      if (msg[0] === 1) {
+        const req = JSON.parse(Buffer.from(msg.subarray(1)).toString("utf8"));
+        seen.login = req;
+        send(Buffer.concat([Buffer.of(1), Buffer.from(JSON.stringify({ id: req.id, ok: true, data: reply }), "utf8")]));
+        return;
+      }
+      const req = openP2d(Buffer.from(msg));
+      seen.who = req;
+      const ans = { id: req.id, ok: true, data: who };
+      if (whoHow === "plain") send(Buffer.concat([Buffer.of(1), Buffer.from(JSON.stringify(ans), "utf8")]));
+      else if (whoHow === "other_key") send(sealD2p(kP2dV, 1, ans));
+      else send(sealD2p(kD2pV, 1, ans));
+    } };
+  };
+  const phone = { privateKey: await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", d: b(H(V.keys.phone.d)), x: b(H(V.keys.phone.pk).subarray(1, 33)), y: b(H(V.keys.phone.pk).subarray(33)) },
+    { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]), pk: H(V.keys.phone.pk) };
+  const iv = u(v.user.box).subarray(0, 12);
+  const start = () => c.startLoginSession(v.user.password, phone.privateKey, H(v.pk_phone), H(v.pk_d), { keyPair: e, nonce: H(v.n_p), iv });
+  const t = light(v.reply, v.who);
+  c = new Client(t, { timeoutMs: 500 });
+  const who = await start();
+  assert.deepEqual(who, { user: v.who.user, name: "User (test)", role: "user" }, "the light names the user of the password, sealed");
+  assert.deepEqual(t.seen.login.args, v.args);
+  assert.equal(t.seen.login.op, "session.login");
+  assert.equal(t.seen.who.op, "session.who", "the first sealed request of the session asks who it is");
+  // the light's side: S_d opens the box; e_d and S_d give the session keys
+  const sd = createECDH("prime256v1");
+  sd.setPrivateKey(Buffer.from(V.keys.sd.d, "hex"));
+  const seenArgs = t.seen.login.args;
+  const raw = u(seenArgs.box);
+  const K = hk(sd.computeSecret(u(seenArgs.pk_e)), u(seenArgs.n_p), V.labels.login);
+  const d = createDecipheriv("aes-256-gcm", K, raw.subarray(0, 12));
+  d.setAAD(A(V.labels.login_aad));
+  d.setAuthTag(raw.subarray(raw.length - 16));
+  const pt = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
+  assert.equal(pt.subarray(65).toString("utf8"), v.user.password);
+  const ed = createECDH("prime256v1");
+  ed.setPrivateKey(Buffer.from(v.e_d.d, "hex"));
+  const ikm = Buffer.concat([ed.computeSecret(pt.subarray(0, 65)), ed.computeSecret(u(seenArgs.pk_e)), sd.computeSecret(u(seenArgs.pk_e))]);
+  const salt = Buffer.concat([u(seenArgs.n_p), u(v.reply.n_d), sha(raw)]);
+  assert.equal(hk(ikm, salt, V.labels.login_p2d).toString("hex"), v.k_p2d);
+  assert.equal(hk(ikm, salt, V.labels.login_d2p).toString("hex"), v.k_d2p);
+  const frame = Buffer.from(await c.channel.seal({ id: 9, op: "state.get" }));
+  assert.equal(frame[0], 2);
+  assert.equal(frame.readBigUInt64BE(1), 2n, "session.who used counter 1");
+  assert.deepEqual(openP2d(frame), { id: 9, op: "state.get" });
+  await assert.rejects(c.startLoginSession("", phone.privateKey, H(v.pk_phone), H(v.pk_d)), (x) => x.code === "bad_request");
+  // a session.who without a proper user, name or role: no session
+  for (const bad of [{ name: "U", role: "user" }, { ...v.who, role: "boss" }, { ...v.who, name: "" }, { ...v.who, name: "\u00fc".repeat(17) },
+    { user: v.who.user, role: "user" }, { ...v.who, user: "B2B2B2B2B2B2B2B2" }, null]) {
+    c = new Client(light(v.reply, bad), { timeoutMs: 500 });
+    await assert.rejects(start(), (x) => x.code === "bad_reply");
+    assert.equal(c.channel, null);
+  }
+  // who it is cannot come plain, nor sealed under any other key (a man in the middle has neither key): no session
+  for (const how of ["plain", "other_key"]) {
+    c = new Client(light(v.reply, v.who, how), { timeoutMs: 200 });
+    c.warn = () => {};
+    await assert.rejects(start(), (x) => x.code === "timeout");
+    assert.equal(c.channel, null);
+  }
+  // the plain reply naming someone else changes nothing: only the sealed session.who counts
+  c = new Client(light({ ...v.reply, user: "a1a1a1a1a1a1a1a1", name: "Admin", role: "admin" }, v.who), { timeoutMs: 500 });
+  assert.deepEqual(await start(), v.who);
+});
+
 test("relay: the gateway's own refusal of a pairing step (kind 0x10, the light request's id) fails that request", async () => {
   const c = new Client({ write: async () => {} }, { timeoutMs: 500 });
   const gw = (o) => { for (const p of fragment(new Uint8Array(Buffer.concat([Buffer.of(0x10), A(JSON.stringify(o))])))) c.receivePacket(p); };

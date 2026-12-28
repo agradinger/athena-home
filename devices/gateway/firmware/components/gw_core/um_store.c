@@ -333,6 +333,10 @@ bool gw_um_dir_plain(const gw_um_users_t *s, const um_dir_gw_t *gws, size_t n_gw
         memcpy(out->users[i].id, s->u[i].id, UM_ID_LEN);
         out->users[i].gen = s->u[i].gen;
         out->users[i].role = s->u[i].role;
+        /* the name for the lights (session.login answers it): at most UM_NAME_MAX bytes, cut at a UTF-8 boundary */
+        const size_t nl = gw_utf8_cut(s->u[i].name, strnlen(s->u[i].name, sizeof(s->u[i].name)), UM_NAME_MAX);
+        memcpy(out->users[i].name, s->u[i].name, nl);
+        out->users[i].name[nl] = '\0';
         memcpy(out->users[i].verifier, s->u[i].verifier, UM_VERIFIER_LEN);
     }
     out->n_gws = (uint8_t)n_gws;
@@ -470,8 +474,8 @@ gw_tok_t gw_um_token_check(const gw_um_users_t *s, const um_token_t *t, const ui
     if (s == NULL || t == NULL || kid == NULL || memcmp(t->kid, kid, UM_KID_LEN) != 0) {
         return GW_TOK_BAD;
     }
-    if (now >= t->exp) {
-        return GW_TOK_EXPIRED;
+    if (need != GW_TOK_RENEW && now >= t->exp) {
+        return GW_TOK_EXPIRED; /* renew takes any age: revocation is by gen, not by time */
     }
     const int i = gw_um_user_find(s, t->user);
     if (i < 0) {
