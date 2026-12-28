@@ -29,6 +29,7 @@
 #include "pair.h"
 #include "phones.h"
 #include "settings.h"
+#include "trust.h"
 #include "weblog.h"
 
 #define RESTART_DELAY_MS 1000    /* lets the reply go out first */
@@ -50,6 +51,7 @@ static const char *TAG = "ops";
 #define PASSWORD_TEXT "The password needs 1 to 128 characters"
 #define NO_ADMIN_TEXT "Set the admin password first"
 #define SAME_TEXT "Admin and user password must be different"
+#define UM_MANAGED_TEXT "Users are managed in the Athena Home app."
 
 /* ---------------------------------------------------------------- listeners, restart */
 
@@ -329,12 +331,30 @@ static bool op_state_set(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_er
     return *data != NULL || no_memory(err);
 }
 
+/* The settings description; a trusted light leaves out the groups of its own passwords (the user management
+ * manages the users). */
 static bool op_settings_schema(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)args;
     (void)ctx;
-    *data = cmd_settings_schema_json();
-    return *data != NULL || no_memory(err);
+    cJSON *o = cmd_settings_schema_json();
+    if (o == NULL) {
+        return no_memory(err);
+    }
+    if (trust_state() == TRUST_TRUSTED) {
+        cJSON *groups = cJSON_GetObjectItemCaseSensitive(o, "groups");
+        cJSON *g = cJSON_IsArray(groups) ? groups->child : NULL;
+        while (g != NULL) {
+            cJSON *next = g->next;
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(g, "id");
+            if (cJSON_IsString(id) && (strcmp(id->valuestring, "admin") == 0 || strcmp(id->valuestring, "user_pw") == 0)) {
+                cJSON_Delete(cJSON_DetachItemViaPointer(groups, g));
+            }
+            g = next;
+        }
+    }
+    *data = o;
+    return true;
 }
 
 static bool op_matrix_test(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
@@ -572,6 +592,9 @@ static bool op_name_set(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_err
 static bool op_auth_set_admin(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)ctx;
+    if (trust_state() == TRUST_TRUSTED) {
+        return fail(err, "um_managed", UM_MANAGED_TEXT);
+    }
     bool changed = false;
     switch (auth_set_admin_from_phone(arg_string(args, "password"), &changed)) {
     case AUTH_OK:
@@ -598,7 +621,9 @@ static bool op_auth_user_get(const cJSON *args, ops_ctx_t *ctx, cJSON **data, op
     (void)args;
     (void)ctx;
     const char *text;
-    if (auth_has_user()) {
+    if (trust_state() == TRUST_TRUSTED) {
+        text = UM_MANAGED_TEXT;
+    } else if (auth_has_user()) {
         text = "A user password is set. It lets people use the light on its web page, but not change settings.";
     } else if (auth_has_admin()) {
         text = "No user password is set.";
@@ -611,6 +636,9 @@ static bool op_auth_user_get(const cJSON *args, ops_ctx_t *ctx, cJSON **data, op
 /* {password} -> {message}: set or change the user password (web login for the light only). */
 static bool op_auth_set_user(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
+    if (trust_state() == TRUST_TRUSTED) {
+        return fail(err, "um_managed", UM_MANAGED_TEXT);
+    }
     switch (auth_set_password(AUTH_ROLE_USER, arg_string(args, "password"), NULL)) {
     case AUTH_OK:
         ESP_LOGI(TAG, "user password set (%s)", via(ctx));
@@ -632,6 +660,9 @@ static bool op_auth_set_user(const cJSON *args, ops_ctx_t *ctx, cJSON **data, op
 static bool op_auth_clear_user(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)args;
+    if (trust_state() == TRUST_TRUSTED) {
+        return fail(err, "um_managed", UM_MANAGED_TEXT);
+    }
     switch (auth_clear_user()) {
     case AUTH_OK:
         ESP_LOGI(TAG, "user password removed (%s)", via(ctx));
@@ -671,16 +702,18 @@ static bool op_phones_get(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_e
     return reply_text(data, err, text);
 }
 
-/* {} -> {message, forget}: every phone is forgotten, the caller's too. */
+/* {} -> {message, forget}: every phone is forgotten, the caller's too; the pairing window opens at once. */
 static bool op_phones_forget_all(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)args;
     if (phones_forget_all() != ESP_OK) {
         return fail(err, "internal", SAVE_FAILED_TEXT);
     }
-    ESP_LOGI(TAG, "all phones forgotten (%s)", via(ctx));
+    pair_open_window(); /* so a phone can pair again, also through a gateway's relay, without touching the light */
+    ESP_LOGI(TAG, "all phones forgotten (%s), pairing open", via(ctx));
     ops_notify(OPS_EV_PHONES);
-    return reply_message(data, err, "All phones forgotten, this one too. Pair again to use the app.", false, true);
+    return reply_message(data, err, "All phones forgotten, this one too. Pairing is open now: pair again to use the app.",
+                         false, true);
 }
 
 /* ---------------------------------------------------------------- diagnostics */
@@ -770,8 +803,8 @@ static bool op_diag_log(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_err
 
 /* ---------------------------------------------------------------- reset */
 
-/* {} -> {message, restart, forget}: passwords, logins, phones, name, certificate and the saved light are erased,
- * Wi-Fi stays; the light restarts after the reply. */
+/* {} -> {message, restart, forget}: passwords, logins, phones, name, certificate, the saved light and the user
+ * management are erased, Wi-Fi stays; the light restarts after the reply and opens the pairing window by itself. */
 static bool op_reset_accounts(const cJSON *args, ops_ctx_t *ctx, cJSON **data, ops_error_t *err)
 {
     (void)args;
@@ -783,8 +816,8 @@ static bool op_reset_accounts(const cJSON *args, ops_ctx_t *ctx, cJSON **data, o
     }
     cJSON *o = NULL;
     if (!reply_message(&o, err,
-                       "Accounts and settings erased. Wi-Fi stays. The light restarts. Then unplug it, plug it in "
-                       "again and pair this phone again.",
+                       "Accounts and settings erased. Wi-Fi stays. The light restarts with pairing open: pair this "
+                       "phone again, next to the light or through a gateway.",
                        true, true)) {
         return false; /* nothing erased yet */
     }

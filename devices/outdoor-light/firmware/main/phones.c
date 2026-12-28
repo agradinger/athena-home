@@ -172,3 +172,20 @@ esp_err_t phones_forget_all(void)
     ESP_LOGW(TAG, "all phones forgotten: %s", esp_err_to_name(err));
     return err;
 }
+
+esp_err_t phones_demote_all(void)
+{
+    ESP_RETURN_ON_FALSE(s_lock != NULL, ESP_ERR_INVALID_STATE, TAG, "not initialised");
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    unsigned demoted = 0;
+    for (uint8_t i = 0; i < s_table.count; i++) {
+        if (s_table.rec[i].role != PHONE_ROLE_USER) {
+            s_table.rec[i].role = PHONE_ROLE_USER;
+            demoted++;
+        }
+    }
+    const esp_err_t err = demoted > 0 ? save_locked() : ESP_OK;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "%u admin phones are user phones now: %s", demoted, esp_err_to_name(err));
+    return err;
+}

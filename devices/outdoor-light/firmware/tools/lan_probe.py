@@ -8,10 +8,11 @@
   2. pair.start answers ble_only (pairing only over Bluetooth);
   3. a message length of 0 closes the connection;
   4. a third connection is not served while 2 are open (and is served once one of them closes);
-  5. a link without an authenticated session closes after about 10 s.
+  5. garbage session.token, um.directory and um.join answer an error and change nothing (hello's um stays the same);
+  6. a link without an authenticated session closes after about 10 s, also after a refused session.token.
 
-Needs no other gateway link to be open (e.g. a real gateway in use). Sends only plain hello and pair.start, never a
-key or password. Exit code 0 = all passed, 1 = a check failed, 2 = the light was not reachable.
+Needs no other gateway link to be open (e.g. a real gateway in use). Sends only plain hello, pair.start and random
+bytes as token, directory and key box, never a real key, token or password. Exit code 0 = all passed, 1 = a check failed, 2 = the light was not reachable.
 """
 import argparse
 import base64
@@ -185,6 +186,27 @@ class Probe:
             for s in (a, b, c):
                 close_quietly(s)
 
+    def check_um_garbage(self):
+        s = self.open()
+        try:
+            before = (request(s, 1, "hello", {}, self.timeout).get("data") or {}).get("um")
+            # random bytes in the right shapes: a 167-byte token, a 200-byte directory, a 125-byte key box
+            cases = (
+                ("session.token", {"token": b64url(os.urandom(167)), "pk_e": b64url(b"\x04" + os.urandom(64)),
+                                   "n_p": b64url(os.urandom(16))}),
+                ("um.directory", {"dir": b64url(os.urandom(200))}),
+                ("um.join", {"dir": b64url(os.urandom(200)), "k_dir_box": b64url(os.urandom(125))}),
+            )
+            for i, (op, args) in enumerate(cases):
+                r = request(s, 2 + i, op, args, self.timeout)
+                code = (r.get("error") or {}).get("code")
+                self.result(r.get("ok") is False and isinstance(code, str), "%s with garbage: an error" % op,
+                            code if r.get("ok") is False else json.dumps(r)[:200])
+            after = (request(s, 9, "hello", {}, self.timeout).get("data") or {}).get("um")
+            self.result(after == before, "garbage changes nothing (hello um)", json.dumps(after))
+        finally:
+            close_quietly(s)
+
     def check_idle(self):
         time.sleep(1.0)  # let the light close the links of the last check
         start = time.monotonic()
@@ -194,6 +216,10 @@ class Probe:
             if r.get("ok") is not True:
                 self.result(False, "idle link closes after about 10 s", "hello failed")
                 return
+            # a refused session.token gives no session either
+            request(s, 2, "session.token", {"token": b64url(os.urandom(167)),
+                                            "pk_e": b64url(b"\x04" + os.urandom(64)),
+                                            "n_p": b64url(os.urandom(16))}, self.timeout)
             limit = IDLE_S + IDLE_SLACK_S[1] - (time.monotonic() - start)
             closed = closed_within(s, max(limit, 0.1))
             took = time.monotonic() - start
@@ -218,7 +244,8 @@ def main():
         print("cannot connect to %s:%d: %s" % (args.host, args.port, e))
         return 2
     time.sleep(0.5)
-    for check in (probe.check_hello_and_pair, probe.check_len0, probe.check_third_link, probe.check_idle):
+    for check in (probe.check_hello_and_pair, probe.check_len0, probe.check_third_link, probe.check_um_garbage,
+                  probe.check_idle):
         try:
             check()
         except (OSError, ValueError, Closed) as e:

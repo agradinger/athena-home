@@ -98,6 +98,11 @@ input[type=password], input[type=text] { width: 100%; padding: 14px; font-size: 
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #ffb84d33; }
 .net-row { display: flex; gap: 8px; align-items: center; }
 .net-row input { flex: 1; min-width: 0; }
+/* the browser flag help of the sign-in: an address with its Copy button per browser */
+.flag-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.flag-row .muted { flex-basis: 100%; }
+.flag-row input { flex: 1; min-width: 0; font-size: .9rem; }
+#flag_help ol { margin: 14px 0 0; padding-left: 20px; }
 .chip:disabled, .btn.sec:disabled { opacity: .5; }
 
 /* pairing picture: 32 x 8 LEDs */
@@ -120,3 +125,5 @@ input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #ffb84d33; }
 .spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent);
            animation: spin 1s linear infinite; margin: 30vh auto 16px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* the users view: the note above the cards */
+section[data-view="users"] > .muted { margin: 0 0 14px; }

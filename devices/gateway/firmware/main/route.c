@@ -23,17 +23,29 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "mdns.h"
+#include "sdkconfig.h"
 #include "gatt.h"
 #include "gw_core.h"
+#include "gw_relay.h"
 #include "lamp_ble_frame.h"
+#include "olp_json.h"
 #include "olp_lan_frame.h"
 #include "setup.h"
+#include "um.h"
 #include "wifi.h"
 
-#define UP_STACK 8192          /* cJSON, mDNS, the TCP connect, and ECDH with the box buffers (setup.c) */
+#define UP_STACK 10240         /* cJSON, mDNS, the TCP connect, ECDH with the box buffers (setup.c), ECDSA (um.c) */
 #define LAN_STACK 4096
 #define TASK_PRIO 5
 #define QUEUE_DEPTH 4          /* messages of one phone waiting for its up task; more are dropped */
+#define RELAY_STACK 4096
+#define RELAY_QUEUE_DEPTH 8    /* messages of the light waiting for the relay task */
+#define RELAY_TICK_MS 100      /* relay task: a closed phone connection is seen within this */
+#define RELAY_OPEN_MS 5000     /* connect, MTU, discovery, subscribe */
+#define RELAY_WAIT_PUSH_MS 5000 /* a relay waits this long for a running directory push */
+#define RELAY_WAIT_SCAN_MS 3000 /* ... and this long for a running scan */
+#define PUSH_ANSWER_MS 3000    /* the light's answer to um.directory */
+#define PUSH_MSG_MAX (UM_DIR_B64_SIZE + 64)
 #define LOOKUP_MS 3000         /* mDNS: at most 3 s */
 #define CONNECT_MS 3000        /* TCP connect: at most 3 s */
 #define SEND_TIMEOUT_MS 1000   /* SO_SNDTIMEO and the total budget of one LAN frame */
@@ -53,7 +65,7 @@
 #define LAN_DONE_MS 3000        /* ... and are surely over this long after they started */
 #define LAN_JSON_BUDGET 3500    /* gateway.lan: the reply stays well below the 4096-byte message limit */
 #define LAN_QUERY_RESULTS (2 * GW_LAN_MAX) /* answers per query, duplicates included: the table keeps 16 */
-#define DISC_STACK 4096
+#define DISC_STACK 6144        /* also the directory push (TCP, cJSON) */
 #define DISC_PRIO (TASK_PRIO - 1) /* below the phones' up tasks */
 #define DISC_TICK_MS 1000       /* gw_disc: expiry, the Wi-Fi state and the schedule */
 #define DISC_EVERY_MS 30000     /* an mDNS round and a Bluetooth scan each this often */
@@ -67,9 +79,11 @@
 
 static const char *TAG = "route";
 
-/* A message of a phone: [2 bytes room for the LAN header][message]. */
+/* A message of a phone: [2 bytes room for the LAN header][message]. Also a message of the light for the relay task
+ * or a push (then the LAN header room is unused). */
 typedef struct {
     uint32_t gen;
+    uint32_t tag; /* of the light connection (gw_gatt_light_open), for messages of the light */
     size_t len;
     uint8_t buf[];
 } msg_t;
@@ -87,7 +101,44 @@ typedef struct {
     atomic_bool working;  /* the up task handles a message of this slot */
     QueueHandle_t queue;  /* msg_t *, filled by the NimBLE host task */
     lan_reasm_t lan;      /* lan task only */
+    char dev[LIGHT_ID_MAX + 1]; /* the light of the Wi-Fi route (under lock): the push skips it */
 } slot_t;
+
+/* The relay: the one connection of the gateway to a light, for one phone (slot, gen). Under s_relay_mux. The light
+ * connection itself is owned by whoever took s_light_free (the relay, or the directory push). */
+typedef enum {
+    LIGHT_USER_NONE,
+    LIGHT_USER_RELAY,
+    LIGHT_USER_PUSH,
+} light_user_t;
+
+static portMUX_TYPE s_relay_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    bool on;
+    bool up;    /* the light connection is open: only now may the relay task end the relay */
+    int slot;
+    uint32_t gen;
+    bool admin; /* opened with auth by a signed-in admin: pairing steps may pass (gate) */
+    char dev[LIGHT_ID_MAX + 1];
+} s_relay;
+static atomic_int s_light_user;      /* light_user_t */
+static atomic_uint s_light_tag;      /* the number of the current light connection: older events are dropped */
+static atomic_uint s_light_down;     /* the number of the light connection that ended last */
+
+/* A new number for the next light connection (relay or push); never 0. */
+static uint32_t light_tag_next(void)
+{
+    uint32_t t = (uint32_t)atomic_fetch_add(&s_light_tag, 1) + 1;
+    if (t == 0) {
+        t = (uint32_t)atomic_fetch_add(&s_light_tag, 1) + 1;
+    }
+    atomic_store(&s_light_tag, t);
+    return t;
+}
+static SemaphoreHandle_t s_light_free; /* binary: given while nobody uses the light connection */
+static QueueHandle_t s_relay_q;      /* msg_t * of the light, NULL = the light connection ended */
+static QueueHandle_t s_push_q;       /* the same during a push */
+static TaskHandle_t s_relay_task;
 
 static slot_t s_slots[GW_GATT_SLOTS];
 static TaskHandle_t s_up_tasks[GW_GATT_SLOTS];
@@ -98,6 +149,7 @@ static const char *s_id;     /* 12 hex digits (gw_hex_id) */
 static gw_lan_t s_table;     /* the background search's table, under s_table_lock (about 4.5 KB: not on a stack) */
 static SemaphoreHandle_t s_table_lock; /* held briefly only, never across an mDNS or Bluetooth call */
 static uint8_t s_rx[RX_CHUNK]; /* lan task only */
+static uint8_t s_rx_push[RX_CHUNK]; /* gw_disc task only */
 
 /* ---------------------------------------------------------------- mDNS lookup */
 
@@ -333,8 +385,9 @@ static void reply_ok(int slot, uint32_t gen, double id, cJSON *data)
     send_control(slot, gen, o);
 }
 
-/* {"id":..,"ok":false,"error":{"code","message"}}; without id when the request had none. */
-static void reply_error(int slot, uint32_t gen, const double *id, const char *code, const char *message)
+/* {"id":..,"ok":false,"error":{"code","message","retry_s"?}}; without id when the request had none. */
+static void reply_error_retry(int slot, uint32_t gen, const double *id, const char *code, const char *message,
+                              uint32_t retry_s)
 {
     cJSON *o = cJSON_CreateObject();
     cJSON *e = cJSON_CreateObject();
@@ -350,9 +403,17 @@ static void reply_error(int slot, uint32_t gen, const double *id, const char *co
     cJSON_AddFalseToObject(o, "ok");
     cJSON_AddStringToObject(e, "code", code);
     cJSON_AddStringToObject(e, "message", message);
+    if (retry_s > 0) {
+        cJSON_AddNumberToObject(e, "retry_s", retry_s);
+    }
     cJSON_AddItemToObject(o, "error", e);
     send_control(slot, gen, o);
     ESP_LOGI(TAG, "slot %d: %s", slot, code);
+}
+
+static void reply_error(int slot, uint32_t gen, const double *id, const char *code, const char *message)
+{
+    reply_error_retry(slot, gen, id, code, message, 0);
 }
 
 static void op_hello(int slot, uint32_t gen, double id)
@@ -365,8 +426,147 @@ static void op_hello(int slot, uint32_t gen, double id)
         cJSON_AddStringToObject(d, "name", s_name);
         cJSON_AddStringToObject(d, "fw", esp_app_get_description()->version);
         gw_setup_hello(slot, gen, d);
+        gw_um_hello(d);
     }
     reply_ok(slot, gen, id, d);
+}
+
+/* The relay's slot is (slot, gen). */
+static bool relay_is(int slot, uint32_t gen)
+{
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool mine = s_relay.on && s_relay.slot == slot && s_relay.gen == gen;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    return mine;
+}
+
+static int64_t now_ms(void);
+
+/* A route error: code and message for the reply. */
+typedef struct {
+    const char *code;
+    const char *message;
+} route_err_t;
+
+/* The Wi-Fi route: mDNS lookup, TCP. NULL on success (name filled). */
+static const route_err_t *route_lan(int slot, uint32_t gen, const char *d, char name[LIGHT_NAME_MAX + 1])
+{
+    static const route_err_t NO_WIFI = { "no_wifi", "The gateway is not connected to the Wi-Fi" };
+    static const route_err_t NOT_FOUND = { "not_found", "The gateway could not find the light on the Wi-Fi" };
+    static const route_err_t LIGHT_OLD = { "light_old", "The light's firmware is too old for a gateway" };
+    static const route_err_t NO_ADDR = { "unreachable", "The light's address did not come in time" };
+    static const route_err_t NO_TCP = { "unreachable", "The gateway could not connect to the light" };
+    static const route_err_t GONE = { "", "" }; /* the phone left meanwhile: no reply */
+    slot_t *s = &s_slots[slot];
+    if (gw_wifi_state() != GW_WIFI_CONNECTED) {
+        return &NO_WIFI;
+    }
+    light_info_t li;
+    lookup(d, &li);
+    if (!li.found) {
+        return &NOT_FOUND;
+    }
+    if (!li.has_olp) {
+        return &LIGHT_OLD;
+    }
+    if (!li.has_ip) {
+        return &NO_ADDR;
+    }
+    const int fd = tcp_connect(li.ip, li.port);
+    if (fd < 0) {
+        return &NO_TCP;
+    }
+    bool set = false;
+    bool slot_free = false;
+    xSemaphoreTake(s->lock, portMAX_DELAY);
+    slot_free = s->fd < 0;
+    if (slot_free && gw_gatt_current(slot, gen)) {
+        s->fd = fd;
+        s->fd_gen = gen;
+        s->broken = false;
+        strlcpy(s->dev, d, sizeof(s->dev));
+        atomic_store(&s->fd_open, true);
+        set = true;
+    }
+    xSemaphoreGive(s->lock);
+    if (!set) {
+        close(fd);
+        return slot_free ? &GONE : &NO_TCP; /* else the last connection's route did not close in time */
+    }
+    ESP_LOGI(TAG, "slot %d: route to " IPSTR ":%u", slot, IP2STR(&li.ip), li.port);
+    strlcpy(name, li.name, LIGHT_NAME_MAX + 1);
+    return NULL;
+}
+
+/* The relay: the gateway's own Bluetooth connection to the light. NULL on success (name filled). */
+static const route_err_t *route_ble(int slot, uint32_t gen, const char *d, bool admin, char name[LIGHT_NAME_MAX + 1])
+{
+    static const route_err_t NOT_HEARD = { "not_found", "The gateway does not hear the light over Bluetooth" };
+    static const route_err_t BUSY = { "busy", "The gateway is busy. Please try again in a moment." };
+    static const route_err_t NO_BLE = { "unreachable", "The gateway could not connect to the light over Bluetooth" };
+    static const route_err_t GONE = { "", "" };
+    uint8_t addr[6];
+    if (!gw_ble_addr_from_dev(d, addr)) {
+        return &NOT_HEARD;
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool in_use = s_relay.on;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    if (in_use || xSemaphoreTake(s_light_free, pdMS_TO_TICKS(RELAY_WAIT_PUSH_MS)) != pdTRUE) {
+        return &BUSY; /* one relay at a time; a push did not end in time */
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool taken = s_relay.on;
+    if (!taken) {
+        s_relay.on = true;
+        s_relay.slot = slot;
+        s_relay.gen = gen;
+        s_relay.admin = admin;
+        strlcpy(s_relay.dev, d, sizeof(s_relay.dev));
+    }
+    taskEXIT_CRITICAL(&s_relay_mux);
+    if (taken) {
+        xSemaphoreGive(s_light_free);
+        return &BUSY;
+    }
+    for (int waited = 0; gw_gatt_scanning() && waited < RELAY_WAIT_SCAN_MS; waited += TICK_MS) {
+        vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+    }
+    msg_t *old = NULL;
+    while (xQueueReceive(s_relay_q, &old, 0) == pdTRUE) {
+        free(old); /* left from an earlier light connection */
+    }
+    const uint32_t tag = light_tag_next();
+    atomic_store(&s_light_user, LIGHT_USER_RELAY); /* right before the open: only this connection's events count */
+    const esp_err_t err = gw_gatt_light_open(addr, RELAY_OPEN_MS, tag);
+    const bool phone = gw_gatt_current(slot, gen);
+    if (err != ESP_OK || !phone) {
+        atomic_store(&s_light_user, LIGHT_USER_NONE); /* first: the end of this connection is no relay's end */
+        gw_gatt_light_close();
+        taskENTER_CRITICAL(&s_relay_mux);
+        s_relay.on = false;
+        taskEXIT_CRITICAL(&s_relay_mux);
+        xSemaphoreGive(s_light_free);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "slot %d: relay could not connect: %s", slot, esp_err_to_name(err));
+        }
+        return err != ESP_OK ? &NO_BLE : &GONE;
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    s_relay.up = true;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    ESP_LOGI(TAG, "slot %d: relay to %s%s, MTU %u", slot, d, admin ? " (admin)" : "", gw_gatt_light_mtu());
+    xSemaphoreTake(s_table_lock, portMAX_DELAY);
+    const char *n = d;
+    for (size_t i = 0; i < s_table.n_lights; i++) {
+        if (strcmp(s_table.lights[i].dev, d) == 0) {
+            n = s_table.lights[i].name;
+            break;
+        }
+    }
+    strlcpy(name, n, LIGHT_NAME_MAX + 1);
+    xSemaphoreGive(s_table_lock);
+    return NULL;
 }
 
 static void op_route(int slot, uint32_t gen, double id, const cJSON *args)
@@ -378,66 +578,72 @@ static void op_route(int slot, uint32_t gen, double id, const cJSON *args)
         reply_error(slot, gen, &id, "bad_request", "dev missing or not a light id");
         return;
     }
+    const cJSON *jvia = cJSON_IsObject(args) ? cJSON_GetObjectItemCaseSensitive(args, "via") : NULL;
+    gw_via_t via = GW_VIA_ANY;
+    if ((jvia != NULL && !cJSON_IsString(jvia)) || !gw_via_parse(jvia != NULL ? jvia->valuestring : NULL, &via)) {
+        reply_error(slot, gen, &id, "bad_request", "via must be \"lan\" or \"ble\"");
+        return;
+    }
+    const cJSON *auth = cJSON_IsObject(args) ? cJSON_GetObjectItemCaseSensitive(args, "auth") : NULL;
+    if (auth != NULL && !cJSON_IsObject(auth)) {
+        reply_error(slot, gen, &id, "bad_request", "auth must be {token, mac}");
+        return;
+    }
     xSemaphoreTake(s->lock, portMAX_DELAY);
     const bool mine = s->fd >= 0 && s->fd_gen == gen;
     xSemaphoreGive(s->lock);
-    if (mine) {
+    if (mine || relay_is(slot, gen)) {
         reply_error(slot, gen, &id, "busy", "This Bluetooth connection already has a route");
         return;
+    }
+    if (auth != NULL) {
+        const char *message = "";
+        const char *code = gw_um_route_auth(slot, gen, d, gw_via_name(via), auth, &message);
+        if (code != NULL) {
+            reply_error(slot, gen, &id, code, message);
+            return;
+        }
     }
     /* the route of the slot's last connection may still be closing (the lan task needs up to one tick) */
     for (int i = 0; i < OLD_ROUTE_WAIT_TICKS && atomic_load(&s->fd_open); i++) {
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
     }
-    if (gw_wifi_state() != GW_WIFI_CONNECTED) {
-        reply_error(slot, gen, &id, "no_wifi", "The gateway is not connected to the Wi-Fi");
-        return;
-    }
-    light_info_t li;
-    lookup(d, &li);
-    if (!li.found) {
-        reply_error(slot, gen, &id, "not_found", "The gateway could not find the light on the Wi-Fi");
-        return;
-    }
-    if (!li.has_olp) {
-        reply_error(slot, gen, &id, "light_old", "The light's firmware is too old for a gateway");
-        return;
-    }
-    if (!li.has_ip) {
-        reply_error(slot, gen, &id, "unreachable", "The light's address did not come in time");
-        return;
-    }
-    const int fd = tcp_connect(li.ip, li.port);
-    if (fd < 0) {
-        reply_error(slot, gen, &id, "unreachable", "The gateway could not connect to the light");
-        return;
-    }
+    xSemaphoreTake(s_table_lock, portMAX_DELAY);
+    const bool heard = gw_lan_near(&s_table, d, now_ms(), NULL);
+    xSemaphoreGive(s_table_lock);
 
-    bool set = false;
-    bool slot_free = false;
-    xSemaphoreTake(s->lock, portMAX_DELAY);
-    slot_free = s->fd < 0;
-    if (slot_free && gw_gatt_current(slot, gen)) {
-        s->fd = fd;
-        s->fd_gen = gen;
-        s->broken = false;
-        atomic_store(&s->fd_open, true);
-        set = true;
+    char name[LIGHT_NAME_MAX + 1] = { 0 };
+    const route_err_t *e = NULL;
+    const char *used = "lan";
+    gw_route_step_t step = gw_route_first(via, heard);
+    if (step == GW_ROUTE_LAN) {
+        e = route_lan(slot, gen, d, name);
+        if (e != NULL && e->code[0] != '\0') {
+            const gw_route_step_t next = gw_route_after_lan(via, e->code, heard);
+            step = next == GW_ROUTE_BLE ? GW_ROUTE_BLE : GW_ROUTE_FAIL;
+            if (step == GW_ROUTE_BLE) {
+                ESP_LOGI(TAG, "slot %d: Wi-Fi route: %s, trying the relay", slot, e->code);
+            }
+        }
+    } else if (step == GW_ROUTE_FAIL) {
+        static const route_err_t NOT_HEARD = { "not_found", "The gateway does not hear the light over Bluetooth" };
+        e = &NOT_HEARD;
     }
-    xSemaphoreGive(s->lock);
-    if (!set) {
-        close(fd);
-        if (!slot_free) { /* the last connection's route did not close in time */
-            reply_error(slot, gen, &id, "unreachable", "The gateway could not connect to the light");
-        } /* else the phone left meanwhile */
+    if (step == GW_ROUTE_BLE) {
+        e = route_ble(slot, gen, d, auth != NULL, name);
+        used = "ble";
+    }
+    if (e != NULL) {
+        if (e->code[0] != '\0') {
+            reply_error(slot, gen, &id, e->code, e->message);
+        }
         return;
     }
-    ESP_LOGI(TAG, "slot %d: route to " IPSTR ":%u", slot, IP2STR(&li.ip), li.port);
-
     cJSON *data = cJSON_CreateObject();
     if (data != NULL) {
         cJSON_AddStringToObject(data, "dev", d);
-        cJSON_AddStringToObject(data, "name", li.name);
+        cJSON_AddStringToObject(data, "name", name[0] != '\0' ? name : d);
+        cJSON_AddStringToObject(data, "via", used);
     }
     reply_ok(slot, gen, id, data);
 }
@@ -583,6 +789,18 @@ static void op_wifi(int slot, uint32_t gen, double id, const char *what, const c
     gw_setup_apply(&apply); /* wipes apply in any case */
 }
 
+/* um.nonce, um.setup, um.login, um.call (um.c). */
+static void op_um(int slot, uint32_t gen, double id, const char *op, const cJSON *args)
+{
+    gw_um_err_t err = { "bad_request", "Unknown op", 0 };
+    cJSON *data = gw_um_op(slot, gen, op, args, &err);
+    if (data != NULL) {
+        reply_ok(slot, gen, id, data);
+    } else {
+        reply_error_retry(slot, gen, &id, err.code, err.message, err.retry_s);
+    }
+}
+
 static void handle_control(int slot, uint32_t gen, const uint8_t *json, size_t len)
 {
     cJSON *req = cJSON_ParseWithLength((const char *)json, len);
@@ -603,6 +821,8 @@ static void handle_control(int slot, uint32_t gen, const uint8_t *json, size_t l
         op_lan(slot, gen, id);
     } else if (cJSON_IsString(op) && strncmp(op->valuestring, "gateway.wifi.", 13) == 0) {
         op_wifi(slot, gen, id, op->valuestring + 13, args);
+    } else if (cJSON_IsString(op) && strncmp(op->valuestring, "um.", 3) == 0) {
+        op_um(slot, gen, id, op->valuestring, args);
     } else {
         reply_error(slot, gen, &id, "bad_request", "Unknown op");
     }
@@ -611,9 +831,69 @@ static void handle_control(int slot, uint32_t gen, const uint8_t *json, size_t l
 
 /* ---------------------------------------------------------------- forwarding to the light (up task) */
 
+/* The pairing gate of the relay (../../README.md "Bluetooth relay"): a plain message is read exactly as the light
+ * reads it (nesting limit, cJSON over the exact bytes, an object, its case-sensitive op). @return true to forward */
+static bool relay_gate(int slot, uint32_t gen, const uint8_t *msg, size_t len, bool admin)
+{
+    if (len < 1 || msg[0] != GW_KIND_PLAIN) {
+        return true; /* sealed messages are never opened */
+    }
+    const char *json = (const char *)msg + 1;
+    const size_t jlen = len - 1;
+    cJSON *o = olp_json_depth_ok(json, jlen, OLP_JSON_DEPTH_MAX) ? cJSON_ParseWithLength(json, jlen) : NULL;
+    const bool parsed = cJSON_IsObject(o);
+    const cJSON *jop = parsed ? cJSON_GetObjectItemCaseSensitive(o, "op") : NULL;
+    const char *op = cJSON_IsString(jop) ? jop->valuestring : NULL;
+    int8_t rssi = 0;
+    const bool have_rssi = gw_op_is_pairing(op) && gw_gatt_light_rssi(&rssi);
+    const gw_pair_gate_t g =
+        gw_pair_gate(true, parsed, op, admin, have_rssi, rssi, CONFIG_ATHENA_GW_RELAY_PAIR_RSSI);
+    if (g == GW_PAIR_FORBIDDEN || g == GW_PAIR_TOO_FAR) {
+        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(o, "id");
+        const double id = cJSON_IsNumber(jid) ? jid->valuedouble : 0;
+        if (have_rssi) {
+            ESP_LOGI(TAG, "slot %d: pairing step, light at %d dBm (min %d)", slot, rssi,
+                     CONFIG_ATHENA_GW_RELAY_PAIR_RSSI);
+        }
+        reply_error(slot, gen, cJSON_IsNumber(jid) ? &id : NULL, gw_pair_gate_code(g),
+                    g == GW_PAIR_FORBIDDEN ? "Sign in as admin to add a light through the gateway."
+                                           : "The gateway hears the light too weakly to pair it. Move the gateway "
+                                             "closer to the light.");
+    } else if (g == GW_PAIR_DROP) {
+        ESP_LOGW(TAG, "slot %d: unreadable plain message on the relay, %u bytes dropped", slot, (unsigned)len);
+    }
+    cJSON_Delete(o);
+    return g == GW_PAIR_FORWARD;
+}
+
+/* A message of the phone over the relay. */
+static void forward_ble(int slot, msg_t *m)
+{
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool mine = s_relay.on && s_relay.slot == slot && s_relay.gen == m->gen;
+    const bool admin = s_relay.admin;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    if (!mine) {
+        ESP_LOGD(TAG, "slot %d: no route, %u bytes dropped", slot, (unsigned)m->len);
+        return;
+    }
+    const uint8_t *msg = m->buf + LAN_FRAME_HDR_LEN;
+    if (!relay_gate(slot, m->gen, msg, m->len, admin)) {
+        return;
+    }
+    if (gw_gatt_light_send(msg, m->len) != ESP_OK) {
+        ESP_LOGW(TAG, "slot %d: relay send of %u bytes failed, closing", slot, (unsigned)m->len);
+        gw_gatt_light_close(); /* the relay task ends the phone's connection */
+    }
+}
+
 static void forward(int slot, msg_t *m)
 {
     slot_t *s = &s_slots[slot];
+    if (relay_is(slot, m->gen)) {
+        forward_ble(slot, m);
+        return;
+    }
     if (!lan_frame_header(m->len, m->buf)) {
         return;
     }
@@ -708,6 +988,7 @@ static bool route_close(int slot, const char *why, bool end_ble)
     const uint32_t gen = s->fd_gen;
     s->fd = -1;
     s->broken = false;
+    s->dev[0] = '\0';
     atomic_store(&s->fd_open, false);
     xSemaphoreGive(s->lock);
     if (fd < 0) {
@@ -813,9 +1094,179 @@ static void lan_task(void *arg)
     }
 }
 
+/* ---------------------------------------------------------------- relay (relay task) */
+
+/* End the relay: the light connection closes, the light is free again; end_ble also ends the phone's connection. */
+static void relay_end(const char *why, bool end_ble)
+{
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool on = s_relay.on;
+    const int slot = s_relay.slot;
+    const uint32_t gen = s_relay.gen;
+    const bool up = s_relay.up;
+    if (up) {
+        s_relay.on = false;
+        s_relay.up = false;
+        s_relay.admin = false;
+        s_relay.dev[0] = '\0';
+    }
+    taskEXIT_CRITICAL(&s_relay_mux);
+    if (!on || !up) {
+        return; /* none, or still opening: route_ble cleans up itself */
+    }
+    atomic_store(&s_light_user, LIGHT_USER_NONE); /* first: no end marker of this connection reaches a next relay */
+    gw_gatt_light_close();
+    msg_t *m = NULL;
+    while (xQueueReceive(s_relay_q, &m, 0) == pdTRUE) {
+        free(m); /* messages of the light that no phone gets any more */
+    }
+    xSemaphoreGive(s_light_free);
+    if (end_ble) {
+        gw_gatt_end(slot, gen); /* the app connects again */
+    }
+    ESP_LOGI(TAG, "slot %d: relay closed (%s)", slot, why);
+    static bool s_ram_logged;
+    if (!s_ram_logged) {
+        s_ram_logged = true;
+        gw_route_log_ram("after the first relay closed");
+    }
+}
+
+/* Messages of the light go to the relay's phone in order; the relay ends with either side. */
+static void relay_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        msg_t *m = NULL;
+        if (xQueueReceive(s_relay_q, &m, pdMS_TO_TICKS(RELAY_TICK_MS)) == pdTRUE) {
+            if (m == NULL) {
+                continue; /* a wake-up: the end itself is s_light_down, checked below */
+            }
+            taskENTER_CRITICAL(&s_relay_mux);
+            const bool on = s_relay.on && s_relay.gen == m->gen && m->tag == atomic_load(&s_light_tag);
+            const int slot = s_relay.slot;
+            taskEXIT_CRITICAL(&s_relay_mux);
+            const uint8_t kind = m->buf[0];
+            if (on && (kind == GW_KIND_PLAIN || kind == GW_KIND_SEALED)) {
+                (void)gw_gatt_send(slot, m->gen, m->buf, m->len); /* logs a failure; the app runs into its timeout */
+            } else if (on) {
+                /* only OLP1 messages go to the phone: a light can never pose as the gateway (kind 0x10) */
+                ESP_LOGW(TAG, "slot %d: unknown kind from the light, %u bytes dropped", slot, (unsigned)m->len);
+            }
+            free(m);
+        }
+        taskENTER_CRITICAL(&s_relay_mux);
+        const bool on = s_relay.on && s_relay.up;
+        const int slot = s_relay.slot;
+        const uint32_t gen = s_relay.gen;
+        taskEXIT_CRITICAL(&s_relay_mux);
+        if (on && atomic_load(&s_light_user) == LIGHT_USER_RELAY &&
+            atomic_load(&s_light_down) == atomic_load(&s_light_tag)) {
+            relay_end("the light's connection ended", true);
+        } else if (on && !gw_gatt_current(slot, gen)) {
+            relay_end("Bluetooth connection ended", false);
+        }
+    }
+}
+
+/* NimBLE host task: a message of the light, to the relay task or the running push. */
+void gw_route_light_msg(uint32_t tag, const uint8_t *msg, size_t len)
+{
+    const int user = atomic_load(&s_light_user);
+    if (msg == NULL || len == 0 || len > BLE_FRAME_MSG_MAX || user == LIGHT_USER_NONE ||
+        tag != atomic_load(&s_light_tag)) {
+        return; /* nobody uses the light connection, or a message of an older one */
+    }
+    msg_t *m = malloc(sizeof(msg_t) + len);
+    if (m == NULL) {
+        ESP_LOGW(TAG, "light: out of memory, %u bytes dropped", (unsigned)len);
+        return;
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    m->gen = s_relay.gen;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    m->tag = tag;
+    m->len = len;
+    memcpy(m->buf, msg, len);
+    QueueHandle_t q = user == LIGHT_USER_RELAY ? s_relay_q : s_push_q;
+    if (xQueueSend(q, &m, 0) != pdTRUE) {
+        free(m);
+        ESP_LOGW(TAG, "light: queue full, %u bytes dropped", (unsigned)len);
+    }
+}
+
+/* NimBLE host task: the light connection ended. */
+void gw_route_light_down(uint32_t tag)
+{
+    if (tag != atomic_load(&s_light_tag)) {
+        return; /* the end of an older connection is nobody's end (and must not hide the current one's) */
+    }
+    atomic_store(&s_light_down, tag);
+    const int user = atomic_load(&s_light_user);
+    if (user == LIGHT_USER_NONE) {
+        return;
+    }
+    msg_t *none = NULL;
+    QueueHandle_t q = user == LIGHT_USER_RELAY ? s_relay_q : s_push_q;
+    if (xQueueSendToBack(q, &none, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "light: end not queued"); /* the relay task still sees the phone's end */
+    }
+}
+
 /* ---------------------------------------------------------------- background search (gw_disc task) */
 
 static mdns_search_once_t *s_stuck[2]; /* [0] lights, [1] gateways: a query that did not end; under s_lookup_lock */
+
+/* The address and LAN port of each light from the last mDNS answers, for the directory push (gw_disc task only). */
+typedef struct {
+    char dev[GW_LAN_ID_MAX + 1];
+    esp_ip4_addr_t ip;
+    uint16_t port;
+    int64_t seen_ms;
+} light_addr_t;
+static light_addr_t s_addrs[GW_LAN_MAX];
+static gw_push_t s_push;               /* gw_disc task only */
+static lan_reasm_t s_push_reasm;       /* gw_disc task only */
+
+static void addr_note(const char *id, size_t id_len, const mdns_result_t *r, uint16_t port)
+{
+    if (id_len == 0 || id_len > GW_LAN_ID_MAX || port == 0) {
+        return;
+    }
+    const mdns_ip_addr_t *a = r->addr;
+    while (a != NULL && a->addr.type != ESP_IPADDR_TYPE_V4) {
+        a = a->next;
+    }
+    if (a == NULL) {
+        return;
+    }
+    int k = -1;
+    for (int i = 0; i < GW_LAN_MAX; i++) {
+        if (strlen(s_addrs[i].dev) == id_len && memcmp(s_addrs[i].dev, id, id_len) == 0) {
+            k = i;
+            break;
+        }
+        if (k < 0 || s_addrs[i].seen_ms < s_addrs[k].seen_ms) {
+            k = i; /* the oldest (or an empty one) unless the id is found */
+        }
+    }
+    light_addr_t *e = &s_addrs[k];
+    memcpy(e->dev, id, id_len);
+    e->dev[id_len] = '\0';
+    e->ip = a->addr.u_addr.ip4;
+    e->port = port;
+    e->seen_ms = now_ms();
+}
+
+static const light_addr_t *addr_find(const char *dev)
+{
+    for (int i = 0; i < GW_LAN_MAX; i++) {
+        if (s_addrs[i].dev[0] != '\0' && strcmp(s_addrs[i].dev, dev) == 0) {
+            return &s_addrs[i];
+        }
+    }
+    return NULL;
+}
 static uint32_t s_search;              /* the number of the last mDNS round */
 static bool s_start_warned;            /* "could not start" is logged once until a query starts again */
 
@@ -846,8 +1297,11 @@ static unsigned lan_collect(const mdns_result_t *r, bool lights, uint32_t search
             const char *olp = txt_get(r, "olp", &olp_len);
             size_t fw_len = 0;
             const char *fw = txt_get(r, "version", &fw_len);
-            res = gw_lan_light_mdns(&s_table, search, now_ms(), id, id_len, name, name_len,
-                                    parse_port(olp, olp_len) != 0, fw, fw_len);
+            const uint16_t port = parse_port(olp, olp_len);
+            res = gw_lan_light_mdns(&s_table, search, now_ms(), id, id_len, name, name_len, port != 0, fw, fw_len);
+            if (res != GW_LAN_SKIPPED) {
+                addr_note(id, id_len, r, port);
+            }
         } else {
             res = gw_lan_peer_mdns(&s_table, search, now_ms(), s_id, id, id_len, name, name_len);
         }
@@ -936,7 +1390,7 @@ static bool disc_mdns(void)
     return true;
 }
 
-/* True while any phone has a route open: no Bluetooth scan then. */
+/* True while any phone has a route open, or the gateway's own connection to a light is up: no Bluetooth scan then. */
 static bool any_route_open(void)
 {
     for (int i = 0; i < GW_GATT_SLOTS; i++) {
@@ -944,7 +1398,223 @@ static bool any_route_open(void)
             return true;
         }
     }
-    return false;
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool relay = s_relay.on;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    return relay || gw_gatt_light_busy();
+}
+
+/* Is a route (Wi-Fi or relay) open to dev? The push skips that light. */
+static bool route_open_to(const char *dev)
+{
+    for (int i = 0; i < GW_GATT_SLOTS; i++) {
+        slot_t *s = &s_slots[i];
+        xSemaphoreTake(s->lock, portMAX_DELAY);
+        const bool open = s->fd >= 0 && strcmp(s->dev, dev) == 0;
+        xSemaphoreGive(s->lock);
+        if (open) {
+            return true;
+        }
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    const bool relay = s_relay.on && strcmp(s_relay.dev, dev) == 0;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    return relay;
+}
+
+/* ---------------------------------------------------------------- directory push (gw_disc task) */
+
+/* The light's plain answer to the push (id 1): ok and data.seq, or the error code. @return false if it is not one */
+static bool push_answer(const uint8_t *msg, size_t len, bool *ok, uint32_t *seq, char code[24])
+{
+    if (len < 2 || msg[0] != GW_KIND_PLAIN) {
+        return false;
+    }
+    cJSON *o = cJSON_ParseWithLength((const char *)msg + 1, len - 1);
+    const cJSON *id = cJSON_IsObject(o) ? cJSON_GetObjectItemCaseSensitive(o, "id") : NULL;
+    const bool mine = cJSON_IsNumber(id) && id->valuedouble == 1;
+    if (mine) {
+        *ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(o, "ok"));
+        const cJSON *data = cJSON_GetObjectItemCaseSensitive(o, "data");
+        const cJSON *jseq = cJSON_IsObject(data) ? cJSON_GetObjectItemCaseSensitive(data, "seq") : NULL;
+        *seq = cJSON_IsNumber(jseq) && jseq->valuedouble >= 0 && jseq->valuedouble <= UINT32_MAX
+                   ? (uint32_t)jseq->valuedouble
+                   : 0;
+        const cJSON *e = cJSON_GetObjectItemCaseSensitive(o, "error");
+        const cJSON *c = cJSON_IsObject(e) ? cJSON_GetObjectItemCaseSensitive(e, "code") : NULL;
+        strlcpy(code, cJSON_IsString(c) ? c->valuestring : "", 24);
+    }
+    cJSON_Delete(o);
+    return mine;
+}
+
+/* [0x01]{"id":1,"op":"um.directory","args":{"dir":"..."}} into msg. @return its length, 0 if it does not fit */
+static size_t push_message(const char *dir, uint8_t *msg, size_t size)
+{
+    const int n = snprintf((char *)msg + 1, size - 1, "{\"id\":1,\"op\":\"um.directory\",\"args\":{\"dir\":\"%s\"}}", dir);
+    if (n <= 0 || (size_t)n >= size - 1) {
+        return 0;
+    }
+    msg[0] = GW_KIND_PLAIN;
+    return (size_t)n + 1;
+}
+
+/* Over the Wi-Fi: a new TCP connection to the light's LAN port, one frame, the answer within 3 s, close. */
+static gw_push_result_t push_lan(const light_addr_t *a, const uint8_t *msg, size_t len, uint32_t *reply_seq)
+{
+    const int fd = tcp_connect(a->ip, a->port);
+    if (fd < 0) {
+        return GW_PUSH_FAILED;
+    }
+    uint8_t hdr[LAN_FRAME_HDR_LEN];
+    bool sent = lan_frame_header(len, hdr) && send(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr);
+    size_t off = 0;
+    while (sent && off < len) {
+        const ssize_t n = send(fd, msg + off, len - off, 0);
+        if (n <= 0) {
+            sent = false;
+        } else {
+            off += (size_t)n;
+        }
+    }
+    gw_push_result_t res = GW_PUSH_FAILED;
+    lan_reasm_reset(&s_push_reasm);
+    const int64_t end = now_ms() + PUSH_ANSWER_MS;
+    while (sent && res == GW_PUSH_FAILED && now_ms() < end) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        const int64_t left = end - now_ms();
+        struct timeval tv = { .tv_sec = (time_t)(left / 1000), .tv_usec = (suseconds_t)((left % 1000) * 1000) };
+        if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0) {
+            break;
+        }
+        const ssize_t got = recv(fd, s_rx_push, sizeof(s_rx_push), MSG_DONTWAIT);
+        if (got <= 0) {
+            break;
+        }
+        size_t used_all = 0;
+        while (used_all < (size_t)got) {
+            size_t used = 0;
+            const lan_reasm_result_t r = lan_reasm_push(&s_push_reasm, s_rx_push + used_all, (size_t)got - used_all,
+                                                        &used);
+            used_all += used;
+            if (r == LAN_REASM_ERROR) {
+                used_all = (size_t)got;
+                sent = false;
+                break;
+            }
+            if (r != LAN_REASM_DONE) {
+                break;
+            }
+            size_t mlen = 0;
+            const uint8_t *m = lan_reasm_msg(&s_push_reasm, &mlen);
+            bool ok = false;
+            char code[24];
+            if (m != NULL && push_answer(m, mlen, &ok, reply_seq, code)) {
+                res = gw_push_classify(ok, code[0] != '\0' ? code : NULL);
+                break;
+            }
+        }
+    }
+    close(fd);
+    return res;
+}
+
+/* Over the gateway's own Bluetooth connection: connect (5 s), the message, the answer within 3 s, disconnect. */
+static gw_push_result_t push_ble(const char *dev, const uint8_t *msg, size_t len, uint32_t *reply_seq)
+{
+    uint8_t addr[6];
+    if (!gw_ble_addr_from_dev(dev, addr) || xSemaphoreTake(s_light_free, 0) != pdTRUE) {
+        return GW_PUSH_FAILED; /* the relay is open: next round */
+    }
+    msg_t *m = NULL;
+    while (xQueueReceive(s_push_q, &m, 0) == pdTRUE) {
+        free(m); /* left from the last push */
+    }
+    const uint32_t tag = light_tag_next();
+    atomic_store(&s_light_user, LIGHT_USER_PUSH);
+    gw_push_result_t res = GW_PUSH_FAILED;
+    if (gw_gatt_light_open(addr, RELAY_OPEN_MS, tag) == ESP_OK && gw_gatt_light_send(msg, len) == ESP_OK) {
+        const int64_t end = now_ms() + PUSH_ANSWER_MS;
+        while (res == GW_PUSH_FAILED && now_ms() < end) {
+            m = NULL;
+            if (xQueueReceive(s_push_q, &m, pdMS_TO_TICKS(end - now_ms() > 0 ? end - now_ms() : 1)) != pdTRUE ||
+                m == NULL) {
+                break; /* no answer, or the light ended */
+            }
+            if (m->tag != tag) {
+                free(m); /* cannot happen (dropped at once), but never an older connection's answer */
+                continue;
+            }
+            bool ok = false;
+            char code[24];
+            if (push_answer(m->buf, m->len, &ok, reply_seq, code)) {
+                res = gw_push_classify(ok, code[0] != '\0' ? code : NULL);
+            }
+            free(m);
+        }
+    }
+    gw_gatt_light_close();
+    atomic_store(&s_light_user, LIGHT_USER_NONE);
+    while (xQueueReceive(s_push_q, &m, 0) == pdTRUE) {
+        free(m);
+    }
+    xSemaphoreGive(s_light_free);
+    return res;
+}
+
+/* One push round: over the Wi-Fi to every light with a LAN link (lan true), or over Bluetooth to every light heard
+ * that is not on the Wi-Fi. Logs counts only, never the directory. */
+static void push_round(bool lan)
+{
+    static char s_dir[UM_DIR_B64_SIZE];
+    uint32_t seq = 0;
+    if (!gw_um_dir_b64(s_dir, sizeof(s_dir), &seq)) {
+        return; /* no user management: nothing to push */
+    }
+    uint8_t *msg = malloc(PUSH_MSG_MAX);
+    const size_t len = msg != NULL ? push_message(s_dir, msg, PUSH_MSG_MAX) : 0;
+    if (len == 0) {
+        free(msg);
+        return;
+    }
+    char devs[GW_LAN_MAX][GW_LAN_ID_MAX + 1];
+    size_t n = 0;
+    xSemaphoreTake(s_table_lock, portMAX_DELAY);
+    const int64_t now = now_ms();
+    for (size_t i = 0; i < s_table.n_lights && n < GW_LAN_MAX; i++) {
+        const gw_lan_light_t *l = &s_table.lights[i];
+        const bool pick = lan ? (l->mdns && l->olp) : (l->ble && !l->mdns && now - l->ble_ms <= GW_LAN_NEAR_EXPIRE_MS);
+        if (pick) {
+            strlcpy(devs[n++], l->dev, sizeof(devs[0]));
+        }
+    }
+    xSemaphoreGive(s_table_lock);
+    unsigned pushed = 0;
+    unsigned failed = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!gw_push_due(&s_push, devs[i], seq, route_open_to(devs[i]))) {
+            continue;
+        }
+        const light_addr_t *a = lan ? addr_find(devs[i]) : NULL;
+        if (lan && a == NULL) {
+            continue; /* no address yet: the next round */
+        }
+        uint32_t reply_seq = 0;
+        const gw_push_result_t res = lan ? push_lan(a, msg, len, &reply_seq) : push_ble(devs[i], msg, len, &reply_seq);
+        gw_push_note(&s_push, devs[i], seq, res, reply_seq, now_ms());
+        pushed++;
+        failed += res == GW_PUSH_FAILED ? 1u : 0u;
+    }
+    free(msg);
+    if (pushed > 0) {
+        if (failed > 0) {
+            ESP_LOGI(TAG, "um push: %u light%s, %u failed", pushed, pushed == 1 ? "" : "s", failed);
+        } else {
+            ESP_LOGI(TAG, "um push: %u light%s", pushed, pushed == 1 ? "" : "s");
+        }
+    }
 }
 
 static void disc_task(void *arg)
@@ -981,9 +1651,14 @@ static void disc_task(void *arg)
             xSemaphoreGive(s_table_lock);
             ESP_LOGI(TAG, "ble scan: %u lights heard", (unsigned)heard); /* a count only: no names, no addresses */
             scan_start = -1;
+            push_round(false);
         }
         if (connected && now >= next_mdns) {
-            searches += disc_mdns() ? 1u : 0u;
+            const bool ran = disc_mdns();
+            searches += ran ? 1u : 0u;
+            if (ran) {
+                push_round(true);
+            }
             next_mdns = now + DISC_EVERY_MS;
             next_ble = now + DISC_BLE_OFFSET_MS;
             skip_logged = false;
@@ -1084,6 +1759,7 @@ void gw_route_log_ram(const char *when)
         log_stack(name, s_up_tasks[i]);
     }
     log_stack("route_lan", s_lan_task);
+    log_stack("route_relay", s_relay_task);
     log_stack("gw_disc", s_disc_task);
     log_stack("nimble_host", xTaskGetHandle("nimble_host"));
     log_stack("console_repl", xTaskGetHandle("console_repl"));
@@ -1102,8 +1778,17 @@ esp_err_t gw_route_start(const char *name, const char *id)
     s_lookup_done = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_lookup_lock != NULL && s_lookup_done != NULL, ESP_ERR_NO_MEM, TAG, "lookup");
     gw_lan_init(&s_table);
+    gw_push_init(&s_push);
     s_table_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_table_lock != NULL, ESP_ERR_NO_MEM, TAG, "table");
+    s_light_free = xSemaphoreCreateBinary();
+    s_relay_q = xQueueCreate(RELAY_QUEUE_DEPTH, sizeof(msg_t *));
+    s_push_q = xQueueCreate(RELAY_QUEUE_DEPTH, sizeof(msg_t *));
+    ESP_RETURN_ON_FALSE(s_light_free != NULL && s_relay_q != NULL && s_push_q != NULL, ESP_ERR_NO_MEM, TAG, "relay");
+    xSemaphoreGive(s_light_free);
+    atomic_init(&s_light_user, LIGHT_USER_NONE);
+    atomic_init(&s_light_tag, 0);
+    atomic_init(&s_light_down, 0);
     for (int i = 0; i < GW_GATT_SLOTS; i++) {
         slot_t *s = &s_slots[i];
         s->fd = -1;
@@ -1121,6 +1806,8 @@ esp_err_t gw_route_start(const char *name, const char *id)
     }
     ESP_RETURN_ON_FALSE(xTaskCreate(lan_task, "route_lan", LAN_STACK, NULL, TASK_PRIO, &s_lan_task) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "lan task");
+    ESP_RETURN_ON_FALSE(xTaskCreate(relay_task, "route_relay", RELAY_STACK, NULL, TASK_PRIO, &s_relay_task) == pdPASS,
+                        ESP_ERR_NO_MEM, TAG, "relay task");
     ESP_RETURN_ON_FALSE(xTaskCreate(disc_task, "gw_disc", DISC_STACK, NULL, DISC_PRIO, &s_disc_task) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "background search task");
     return ESP_OK;

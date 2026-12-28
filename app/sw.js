@@ -23,6 +23,7 @@ const FILES = [
   "./lib/gateway.js",
   "./lib/route.js",
   "./lib/store.js",
+  "./lib/um.js",
   "./lib/update.js",
 ];
 

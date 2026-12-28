@@ -18,6 +18,8 @@
 #include "lamp_phone.h"
 #include "light.h"
 #include "phones.h"
+#include "settings.h"
+#include "trust.h"
 
 #define PATTERN_MS ((uint32_t)PAIR_GATE_RUN_TIMEOUT_MS)
 #define PHONE_ID_TRIES 8
@@ -116,12 +118,23 @@ esp_err_t pair_init(void)
     ESP_RETURN_ON_FALSE(s_lock == NULL, ESP_ERR_INVALID_STATE, TAG, "already initialised");
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock != NULL, ESP_ERR_NO_MEM, TAG, "lock");
-    /* only after unplugging (power-on), never after a software restart or a crash */
+    /* only after unplugging (power-on), never after a software restart or a crash; and once after "reset accounts"
+       (sys/pair_boot), so the light can be paired again through a gateway's relay without touching it */
+    uint16_t flag = 0;
+    const bool after_reset = settings_get_u16(SETTINGS_NS_SYS, SETTINGS_KEY_PAIR_BOOT, &flag) == ESP_OK && flag != 0;
+    if (after_reset) {
+        const esp_err_t err = settings_erase_key(SETTINGS_NS_SYS, SETTINGS_KEY_PAIR_BOOT);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "clearing the pairing flag: %s", esp_err_to_name(err));
+        }
+    }
     const bool poweron = esp_reset_reason() == ESP_RST_POWERON;
-    pair_gate_init(&s_gate, poweron, now_ms(), (int64_t)CONFIG_OUTDOOR_LIGHT_PAIR_WINDOW_MIN * 60 * 1000,
+    const bool open = poweron || after_reset;
+    pair_gate_init(&s_gate, open, now_ms(), (int64_t)CONFIG_OUTDOOR_LIGHT_PAIR_WINDOW_MIN * 60 * 1000,
                    (uint8_t)CONFIG_OUTDOOR_LIGHT_PAIR_RUNS);
-    ESP_LOGI(TAG, "pairing window %s (%d min, %d runs, min RSSI %d dBm)", poweron ? "open" : "closed",
-             CONFIG_OUTDOOR_LIGHT_PAIR_WINDOW_MIN, CONFIG_OUTDOOR_LIGHT_PAIR_RUNS, CONFIG_OUTDOOR_LIGHT_PAIR_MIN_RSSI);
+    ESP_LOGI(TAG, "pairing window %s%s (%d min, %d runs, min RSSI %d dBm)", open ? "open" : "closed",
+             after_reset && !poweron ? " after the accounts reset" : "", CONFIG_OUTDOOR_LIGHT_PAIR_WINDOW_MIN,
+             CONFIG_OUTDOOR_LIGHT_PAIR_RUNS, CONFIG_OUTDOOR_LIGHT_PAIR_MIN_RSSI);
     return ESP_OK;
 }
 
@@ -357,7 +370,8 @@ pair_err_t pair_run_confirm(uint16_t conn, uint32_t gen, bool near, const uint8_
         run_end("internal error");
         return PAIR_E_INTERNAL;
     }
-    rec.role = pair_role_for(auth_has_admin(), phones_has_admin());
+    /* a trusted light has no admin phones: admin comes only from the user management */
+    rec.role = trust_state() == TRUST_TRUSTED ? PHONE_ROLE_USER : pair_role_for(auth_has_admin(), phones_has_admin());
     /* mac_l first: it needs only id and role, so a failure here never leaves a half-paired phone stored */
     err = olp1_mac_light(s_run.k_cl, s_run.t, rec.id, rec.role, mac_l);
     if (err != ESP_OK) {

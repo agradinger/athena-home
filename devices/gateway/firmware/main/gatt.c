@@ -2,6 +2,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -35,6 +36,9 @@ static const ble_uuid128_t s_svc_uuid = GATEWAY_UUID(0x11);
 static const ble_uuid128_t s_rx_uuid = GATEWAY_UUID(0x12);
 static const ble_uuid128_t s_tx_uuid = GATEWAY_UUID(0x13);
 static const ble_uuid128_t s_light_uuid = GATEWAY_UUID(0x01); /* the light's service (outdoor-light ble.c) */
+static const ble_uuid128_t s_light_rx_uuid = GATEWAY_UUID(0x02);
+static const ble_uuid128_t s_light_tx_uuid = GATEWAY_UUID(0x03);
+#define CCCD_UUID 0x2902
 
 /* One connected phone. Fields except reasm are shared with other tasks (gw_gatt_send() etc.): guarded by s_mux. */
 typedef struct {
@@ -58,6 +62,34 @@ static atomic_bool s_advertising_logged;
 static atomic_bool s_synced; /* the host is synced and s_own_addr_type is set: scans may start */
 
 static int gap_event(struct ble_gap_event *event, void *arg);
+
+/* The gateway's own connection to a light (central). state, handle and the attribute handles are shared with the
+ * calling task: guarded by s_mux. reasm: NimBLE host task only. */
+typedef enum {
+    LIGHT_IDLE,
+    LIGHT_CONNECTING, /* connect, MTU, discovery, subscribe */
+    LIGHT_UP,
+    LIGHT_CLOSING,
+} light_state_t;
+
+static struct {
+    light_state_t state;
+    uint16_t handle;
+    bool have_handle;
+    uint16_t svc_end;
+    uint16_t rx_val;
+    uint16_t tx_val;
+    uint16_t tx_end;
+    uint16_t cccd;
+    int result;        /* the setup's result: 0 or an error; set before done is given */
+    uint32_t tag;      /* the caller's number of this connection (gw_gatt_light_open) */
+    ble_reasm_t reasm;
+} s_light;
+static SemaphoreHandle_t s_light_done; /* the setup ended (result) */
+static SemaphoreHandle_t s_light_gone; /* the connection ended */
+static SemaphoreHandle_t s_light_tx_lock;
+static uint8_t s_light_tx_pkt[BLE_FRAME_PACKET_MAX];
+static uint8_t s_light_rx_pkt[BLE_FRAME_PACKET_MAX]; /* NimBLE host task only */
 
 /* ---------------------------------------------------------------- connections */
 
@@ -99,7 +131,7 @@ static bool current_locked(int slot, uint32_t gen, uint16_t *handle)
 
 static void advertise(void)
 {
-    if (conn_count() >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS || ble_gap_adv_active()) {
+    if (conn_count() >= GW_GATT_PHONES || ble_gap_adv_active()) {
         return;
     }
     struct ble_hs_adv_fields fields;
@@ -210,7 +242,7 @@ static void on_connect(uint16_t handle)
             }
         }
     }
-    if (slot < 0) {
+    if (slot < 0 || conn_count() >= GW_GATT_PHONES) {
         ESP_LOGW(TAG, "no free connection slot, disconnecting %u", handle);
         (void)ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
         return;
@@ -223,7 +255,7 @@ static void on_connect(uint16_t handle)
     c->handle = handle;
     c->gen = s_next_gen++;
     taskEXIT_CRITICAL(&s_mux);
-    ESP_LOGI(TAG, "connected: %u, slot %d (%d of %d)", handle, slot, conn_count(), CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
+    ESP_LOGI(TAG, "connected: %u, slot %d (%d of %d)", handle, slot, conn_count(), GW_GATT_PHONES);
 }
 
 static void on_disconnect(uint16_t handle, int reason)
@@ -384,6 +416,223 @@ static void host_task(void *arg)
     nimble_port_freertos_deinit();
 }
 
+/* ---------------------------------------------------------------- light connection (NimBLE host task) */
+
+/* End the setup with rc (0: up). On an error the state is terminal (CLOSING until the disconnect or the failed
+ * connect event) and the connection is terminated. */
+static void light_setup_done(int rc)
+{
+    uint16_t handle = 0;
+    bool have = false;
+    taskENTER_CRITICAL(&s_mux);
+    const bool setting_up = s_light.state == LIGHT_CONNECTING;
+    if (setting_up) {
+        s_light.result = rc;
+        s_light.state = rc == 0 ? LIGHT_UP : LIGHT_CLOSING;
+        handle = s_light.handle;
+        have = s_light.have_handle;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (!setting_up) {
+        return;
+    }
+    if (rc != 0 && have) {
+        (void)ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    xSemaphoreGive(s_light_done);
+}
+
+static int light_subscribed(uint16_t conn, const struct ble_gatt_error *error, struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn;
+    (void)attr;
+    (void)arg;
+    light_setup_done(error->status == 0 ? 0 : error->status);
+    return 0;
+}
+
+static int light_dsc(uint16_t conn, const struct ble_gatt_error *error, uint16_t chr_val_handle,
+                     const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)chr_val_handle;
+    (void)arg;
+    if (error->status == 0) {
+        if (ble_uuid_cmp(&dsc->uuid.u, BLE_UUID16_DECLARE(CCCD_UUID)) == 0) {
+            s_light.cccd = dsc->handle;
+        }
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE || s_light.cccd == 0) {
+        light_setup_done(error->status != BLE_HS_EDONE ? error->status : BLE_HS_ENOENT);
+        return 0;
+    }
+    static const uint8_t on[2] = { 0x01, 0x00 }; /* notifications */
+    const int rc = ble_gattc_write_flat(conn, s_light.cccd, on, sizeof(on), light_subscribed, NULL);
+    if (rc != 0) {
+        light_setup_done(rc);
+    }
+    return 0;
+}
+
+static int light_chr(uint16_t conn, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        if (s_light.tx_val != 0 && s_light.tx_end == 0 && chr->def_handle > s_light.tx_val) {
+            s_light.tx_end = (uint16_t)(chr->def_handle - 1); /* the next characteristic ends TX's descriptors */
+        }
+        if (ble_uuid_cmp(&chr->uuid.u, &s_light_rx_uuid.u) == 0) {
+            s_light.rx_val = chr->val_handle;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &s_light_tx_uuid.u) == 0) {
+            s_light.tx_val = chr->val_handle;
+        }
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE || s_light.rx_val == 0 || s_light.tx_val == 0) {
+        light_setup_done(error->status != BLE_HS_EDONE ? error->status : BLE_HS_ENOENT);
+        return 0;
+    }
+    if (s_light.tx_end == 0) {
+        s_light.tx_end = s_light.svc_end;
+    }
+    if (s_light.tx_end <= s_light.tx_val) {
+        light_setup_done(BLE_HS_ENOENT);
+        return 0;
+    }
+    const int rc = ble_gattc_disc_all_dscs(conn, (uint16_t)(s_light.tx_val + 1), s_light.tx_end, light_dsc, NULL);
+    if (rc != 0) {
+        light_setup_done(rc);
+    }
+    return 0;
+}
+
+static int light_svc(uint16_t conn, const struct ble_gatt_error *error, const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)arg;
+    static uint16_t s_start;
+    if (error->status == 0) {
+        s_start = svc->start_handle;
+        s_light.svc_end = svc->end_handle;
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE || s_light.svc_end == 0) {
+        light_setup_done(error->status != BLE_HS_EDONE ? error->status : BLE_HS_ENOENT);
+        return 0;
+    }
+    const int rc = ble_gattc_disc_all_chrs(conn, s_start, s_light.svc_end, light_chr, NULL);
+    if (rc != 0) {
+        light_setup_done(rc);
+    }
+    return 0;
+}
+
+static int light_mtu(uint16_t conn, const struct ble_gatt_error *error, uint16_t mtu, void *arg)
+{
+    (void)arg;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "light: MTU exchange %d, keeps %u", error->status, ble_att_mtu(conn));
+    } else {
+        ESP_LOGI(TAG, "light: MTU %u", mtu);
+    }
+    const int rc = ble_gattc_disc_svc_by_uuid(conn, &s_light_uuid.u, light_svc, NULL);
+    if (rc != 0) {
+        light_setup_done(rc);
+    }
+    return 0;
+}
+
+/* Messages of the light: TX notifications, reassembled. */
+static void light_notify(const struct ble_gap_event *event)
+{
+    if (event->notify_rx.attr_handle != s_light.tx_val || event->notify_rx.om == NULL) {
+        return;
+    }
+    const uint16_t len = OS_MBUF_PKTLEN(event->notify_rx.om);
+    uint16_t got = 0;
+    if (len > sizeof(s_light_rx_pkt) ||
+        ble_hs_mbuf_to_flat(event->notify_rx.om, s_light_rx_pkt, sizeof(s_light_rx_pkt), &got) != 0) {
+        ble_reasm_reset(&s_light.reasm);
+        return;
+    }
+    const ble_reasm_result_t res = ble_reasm_push(&s_light.reasm, s_light_rx_pkt, got);
+    if (res == BLE_REASM_DONE) {
+        size_t mlen = 0;
+        const uint8_t *msg = ble_reasm_msg(&s_light.reasm, &mlen);
+        if (msg != NULL) {
+            gw_route_light_msg(s_light.tag, msg, mlen);
+        }
+    } else if (res == BLE_REASM_DROPPED) {
+        ESP_LOGW(TAG, "light: invalid packet, message dropped");
+    }
+}
+
+/* GAP events of the light connection; arg is the tag of the connection they belong to (gw_gatt_light_open). Events
+ * of an older connection never touch the current one: a late connect of it is terminated, the rest is dropped. */
+static int light_event(struct ble_gap_event *event, void *arg)
+{
+    const uint32_t tag = (uint32_t)(uintptr_t)arg;
+    taskENTER_CRITICAL(&s_mux);
+    const bool current = tag == s_light.tag;
+    taskEXIT_CRITICAL(&s_mux);
+    if (!current) {
+        if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status == 0) {
+            ESP_LOGI(TAG, "light: an older connection came up, terminating");
+            (void)ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status != 0) {
+            taskENTER_CRITICAL(&s_mux);
+            s_light.have_handle = false;
+            taskEXIT_CRITICAL(&s_mux);
+            light_setup_done(event->connect.status);
+            taskENTER_CRITICAL(&s_mux);
+            s_light.state = LIGHT_IDLE;
+            taskEXIT_CRITICAL(&s_mux);
+            xSemaphoreGive(s_light_gone);
+            return 0;
+        }
+        taskENTER_CRITICAL(&s_mux);
+        s_light.handle = event->connect.conn_handle;
+        s_light.have_handle = true;
+        const bool wanted = s_light.state == LIGHT_CONNECTING; /* else a close or a timeout came first */
+        taskEXIT_CRITICAL(&s_mux);
+        ble_reasm_reset(&s_light.reasm);
+        if (!wanted) {
+            ESP_LOGI(TAG, "light: connected after it was given up, terminating");
+            (void)ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        {
+            const int rc = ble_gattc_exchange_mtu(event->connect.conn_handle, light_mtu, NULL);
+            if (rc != 0) {
+                light_setup_done(rc);
+            }
+        }
+        return 0;
+    case BLE_GAP_EVENT_DISCONNECT:
+        light_setup_done(BLE_HS_ENOTCONN); /* no-op unless the setup still ran */
+        taskENTER_CRITICAL(&s_mux);
+        s_light.state = LIGHT_IDLE;
+        s_light.have_handle = false;
+        taskEXIT_CRITICAL(&s_mux);
+        ble_reasm_reset(&s_light.reasm);
+        ESP_LOGI(TAG, "light: disconnected, reason 0x%x", event->disconnect.reason);
+        gw_route_light_down(tag);
+        xSemaphoreGive(s_light_gone);
+        return 0;
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        light_notify(event);
+        return 0;
+    case BLE_GAP_EVENT_MTU:
+        return 0;
+    default:
+        return 0;
+    }
+}
+
 /* ---------------------------------------------------------------- other tasks */
 
 esp_err_t gw_gatt_send(int slot, uint32_t gen, const uint8_t *msg, size_t len)
@@ -511,6 +760,182 @@ bool gw_gatt_scan(uint32_t ms)
     return rc == 0;
 }
 
+bool gw_gatt_scanning(void)
+{
+    return ble_gap_disc_active() != 0;
+}
+
+esp_err_t gw_gatt_light_open(const uint8_t addr_msb[6], uint32_t timeout_ms, uint32_t tag)
+{
+    ESP_RETURN_ON_FALSE(addr_msb != NULL && timeout_ms > 0, ESP_ERR_INVALID_ARG, TAG, "light");
+    if (!atomic_load(&s_synced) || s_light_done == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    taskENTER_CRITICAL(&s_mux);
+    const bool idle = s_light.state == LIGHT_IDLE;
+    if (idle) {
+        s_light.state = LIGHT_CONNECTING;
+        s_light.have_handle = false;
+        s_light.svc_end = 0;
+        s_light.rx_val = 0;
+        s_light.tx_val = 0;
+        s_light.tx_end = 0;
+        s_light.cccd = 0;
+        s_light.result = BLE_HS_ETIMEOUT;
+        s_light.tag = tag;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (!idle) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    (void)xSemaphoreTake(s_light_done, 0);
+    (void)xSemaphoreTake(s_light_gone, 0);
+    ble_addr_t peer = { .type = BLE_ADDR_PUBLIC };
+    for (int i = 0; i < 6; i++) {
+        peer.val[i] = addr_msb[5 - i]; /* NimBLE keeps the address least significant byte first */
+    }
+    const int rc = ble_gap_connect(s_own_addr_type, &peer, (int32_t)timeout_ms, NULL, light_event, (void *)(uintptr_t)tag);
+    if (rc != 0) {
+        taskENTER_CRITICAL(&s_mux);
+        s_light.state = LIGHT_IDLE;
+        taskEXIT_CRITICAL(&s_mux);
+        ESP_LOGW(TAG, "light: connect: %d", rc);
+        return ESP_FAIL;
+    }
+    if (xSemaphoreTake(s_light_done, pdMS_TO_TICKS(timeout_ms + 500)) != pdTRUE) {
+        light_setup_done(BLE_HS_ETIMEOUT); /* a running setup ends here; a pending connect is cancelled below */
+    }
+    taskENTER_CRITICAL(&s_mux);
+    const int result = s_light.result;
+    const bool up = s_light.state == LIGHT_UP;
+    taskEXIT_CRITICAL(&s_mux);
+    if (up && result == 0) {
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "light: setup failed: %d", result);
+    gw_gatt_light_close();
+    return result == BLE_HS_ETIMEOUT ? ESP_ERR_TIMEOUT : ESP_FAIL;
+}
+
+bool gw_gatt_light_up(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const bool up = s_light.state == LIGHT_UP;
+    taskEXIT_CRITICAL(&s_mux);
+    return up;
+}
+
+bool gw_gatt_light_busy(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const bool busy = s_light.state != LIGHT_IDLE;
+    taskEXIT_CRITICAL(&s_mux);
+    return busy;
+}
+
+esp_err_t gw_gatt_light_send(const uint8_t *msg, size_t len)
+{
+    ESP_RETURN_ON_FALSE(msg != NULL && len > 0 && len <= BLE_FRAME_MSG_MAX, ESP_ERR_INVALID_ARG, TAG, "len");
+    ESP_RETURN_ON_FALSE(s_light_tx_lock != NULL, ESP_ERR_INVALID_STATE, TAG, "not started");
+    xSemaphoreTake(s_light_tx_lock, portMAX_DELAY);
+    taskENTER_CRITICAL(&s_mux);
+    const bool up = s_light.state == LIGHT_UP;
+    const uint16_t handle = s_light.handle;
+    const uint16_t rx = s_light.rx_val;
+    taskEXIT_CRITICAL(&s_mux);
+    esp_err_t err = up ? ESP_OK : ESP_ERR_INVALID_STATE;
+    ble_frag_t f;
+    if (err == ESP_OK && !ble_frag_init(&f, msg, len, ble_frame_packet_size(ble_att_mtu(handle)))) {
+        err = ESP_ERR_INVALID_ARG;
+    }
+    uint32_t waited_ms = 0;
+    size_t n;
+    while (err == ESP_OK && (n = ble_frag_next(&f, s_light_tx_pkt)) > 0) {
+        for (;;) {
+            if (!gw_gatt_light_up()) {
+                err = ESP_ERR_INVALID_STATE;
+                break;
+            }
+            const int rc = ble_gattc_write_no_rsp_flat(handle, rx, s_light_tx_pkt, (uint16_t)n);
+            if (rc == 0) {
+                break;
+            }
+            if (rc != BLE_HS_ENOMEM && rc != BLE_HS_EBUSY) {
+                err = ESP_ERR_INVALID_STATE;
+                break;
+            }
+            if (waited_ms >= SEND_BUDGET_MS) {
+                err = ESP_ERR_TIMEOUT;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(SEND_RETRY_MS));
+            waited_ms += SEND_RETRY_MS;
+        }
+    }
+    xSemaphoreGive(s_light_tx_lock);
+    if (err != ESP_OK && up) {
+        ESP_LOGW(TAG, "light: send of %u bytes failed: %s", (unsigned)len, esp_err_to_name(err));
+    }
+    return err;
+}
+
+bool gw_gatt_light_rssi(int8_t *rssi)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const bool up = s_light.state == LIGHT_UP;
+    const uint16_t handle = s_light.handle;
+    taskEXIT_CRITICAL(&s_mux);
+    int8_t v = 0;
+    if (!up || ble_gap_conn_rssi(handle, &v) != 0 || v == 127) { /* 127: not available */
+        return false;
+    }
+    *rssi = v;
+    return gw_gatt_light_up();
+}
+
+uint16_t gw_gatt_light_mtu(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const bool up = s_light.state == LIGHT_UP;
+    const uint16_t handle = s_light.handle;
+    taskEXIT_CRITICAL(&s_mux);
+    return up ? ble_att_mtu(handle) : 0;
+}
+
+void gw_gatt_light_close(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    const bool open = s_light.state != LIGHT_IDLE;
+    const bool have = s_light.have_handle;
+    const uint16_t handle = s_light.handle;
+    if (open) {
+        s_light.state = LIGHT_CLOSING; /* also for a pending connect: a late connect event terminates at once */
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (!open) {
+        return;
+    }
+    if (have) {
+        const int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0 && rc != BLE_HS_ENOTCONN && rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "light: terminate: %d", rc);
+        }
+    } else if (ble_gap_conn_active()) {
+        (void)ble_gap_conn_cancel(); /* the connect event follows with an error */
+    }
+    /* else the connect event is on its way: in CLOSING it terminates the connection, the disconnect ends here */
+    if (xSemaphoreTake(s_light_gone, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGW(TAG, "light: disconnect did not come within 1 s");
+        taskENTER_CRITICAL(&s_mux);
+        const bool none = s_light.state == LIGHT_CLOSING && !s_light.have_handle;
+        if (none) {
+            s_light.state = LIGHT_IDLE; /* nothing came and no connection is known: free; later events of it are a
+                                         * connection of this tag and end themselves (not wanted, terminated) */
+        }
+        taskEXIT_CRITICAL(&s_mux);
+    }
+}
+
 /* ---------------------------------------------------------------- start */
 
 esp_err_t gw_gatt_start(const char *name)
@@ -523,6 +948,13 @@ esp_err_t gw_gatt_start(const char *name)
     }
     s_tx_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_tx_lock != NULL, ESP_ERR_NO_MEM, TAG, "tx lock");
+    s_light_tx_lock = xSemaphoreCreateMutex();
+    s_light_done = xSemaphoreCreateBinary();
+    s_light_gone = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_light_tx_lock != NULL && s_light_done != NULL && s_light_gone != NULL, ESP_ERR_NO_MEM, TAG,
+                        "light locks");
+    s_light.state = LIGHT_IDLE;
+    ble_reasm_reset(&s_light.reasm);
 
     ESP_RETURN_ON_ERROR(nimble_port_init(), TAG, "nimble_port_init");
     ble_hs_cfg.sync_cb = on_sync;

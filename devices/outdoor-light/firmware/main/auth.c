@@ -9,7 +9,9 @@
 #include "esp_timer.h"
 #include "lamp_crypto.h"
 #include "lamp_hub.h"
+#include "lamp_um.h"
 #include "settings.h"
+#include "trust.h"
 
 #define ADMIN_WINDOW_US ((int64_t)CONFIG_OUTDOOR_LIGHT_ADMIN_WINDOW_MIN * 60 * 1000000)
 
@@ -23,6 +25,8 @@ static bool s_lock_saved;     /* a failure count is stored in NVS (survives a re
 static bool s_time_fixed;     /* session expiries were checked against a valid clock */
 static bool s_hub_damaged;    /* stored hub data unreadable: no setup until a reset */
 static uint8_t s_dummy_salt[AUTH_SALT_LEN];
+/* the stored blobs (hub data, sessions): static, not on the caller's stack (httpd, olp_worker); under s_mutex */
+static uint8_t s_blob[HUB_BLOB_MAX > AUTH_SESS_BLOB_MAX ? HUB_BLOB_MAX : AUTH_SESS_BLOB_MAX];
 
 /* memset that the compiler must not drop */
 static void wipe(void *p, size_t n)
@@ -57,10 +61,10 @@ bool auth_time_valid(void)
 
 static esp_err_t save_hub_locked(void)
 {
-    uint8_t buf[HUB_BLOB_MAX];
-    const size_t len = hub_data_encode(&s_hub, buf, sizeof(buf));
-    esp_err_t err = len > 0 ? settings_set_blob(SETTINGS_NS_HUB, SETTINGS_KEY_HUB, buf, len) : ESP_ERR_INVALID_STATE;
-    wipe(buf, sizeof(buf));
+    const size_t len = hub_data_encode(&s_hub, s_blob, sizeof(s_blob));
+    esp_err_t err =
+        len > 0 ? settings_set_blob(SETTINGS_NS_HUB, SETTINGS_KEY_HUB, s_blob, len) : ESP_ERR_INVALID_STATE;
+    wipe(s_blob, sizeof(s_blob));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "saving passwords failed: %s", esp_err_to_name(err));
     }
@@ -69,11 +73,10 @@ static esp_err_t save_hub_locked(void)
 
 static void save_sessions_locked(void)
 {
-    uint8_t buf[AUTH_SESS_BLOB_MAX];
-    const size_t len = auth_sess_encode(&s_sess, buf, sizeof(buf));
+    const size_t len = auth_sess_encode(&s_sess, s_blob, sizeof(s_blob));
     const esp_err_t err =
-        len > 0 ? settings_set_blob(SETTINGS_NS_HUB, SETTINGS_KEY_SESS, buf, len) : ESP_ERR_INVALID_STATE;
-    wipe(buf, sizeof(buf));
+        len > 0 ? settings_set_blob(SETTINGS_NS_HUB, SETTINGS_KEY_SESS, s_blob, len) : ESP_ERR_INVALID_STATE;
+    wipe(s_blob, sizeof(s_blob));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "saving sessions failed: %s", esp_err_to_name(err)); /* they still work until restart */
     }
@@ -103,8 +106,10 @@ static void fix_time_locked(void)
     }
 }
 
-/* New session for role; token receives the cookie value. */
-static auth_result_t new_session_locked(auth_role_t role, char token[AUTH_TOKEN_STR_SIZE])
+/* New session for role; token receives the cookie value. user: a user of the user management (trusted light) with its
+ * gen, NULL otherwise. */
+static auth_result_t new_session_user_locked(auth_role_t role, char token[AUTH_TOKEN_STR_SIZE],
+                                             const uint8_t *user, uint32_t gen)
 {
     uint8_t raw[AUTH_TOKEN_LEN];
     uint8_t hash[AUTH_HASH_LEN];
@@ -116,7 +121,9 @@ static auth_result_t new_session_locked(auth_role_t role, char token[AUTH_TOKEN_
         if (valid) {
             auth_sess_fix_time(&s_sess, now); /* drops expired ones first */
         }
-        if (auth_sess_add(&s_sess, hash, (uint8_t)role, now, valid)) {
+        const bool added = user != NULL ? auth_sess_add_user(&s_sess, hash, (uint8_t)role, now, valid, user, gen)
+                                        : auth_sess_add(&s_sess, hash, (uint8_t)role, now, valid);
+        if (added) {
             save_sessions_locked();
             res = AUTH_OK;
         }
@@ -127,6 +134,29 @@ static auth_result_t new_session_locked(auth_role_t role, char token[AUTH_TOKEN_
     wipe(raw, sizeof(raw));
     wipe(hash, sizeof(hash));
     return res;
+}
+
+static auth_result_t new_session_locked(auth_role_t role, char token[AUTH_TOKEN_STR_SIZE])
+{
+    return new_session_user_locked(role, token, NULL, 0);
+}
+
+/* On a trusted light: drop every web login that is not a current user of the directory (also those without a user:
+ * a trusted light has no passwords of its own). */
+static void um_prune_locked(void)
+{
+    um_dir_plain_t dir;
+    uint8_t salt[UM_SALT_LEN];
+    uint32_t iter = 0;
+    if (!trust_dir_copy(&dir, salt, &iter)) {
+        return;
+    }
+    const size_t gone = um_web_prune(&s_sess, &dir);
+    wipe(&dir, sizeof(dir));
+    if (gone > 0) {
+        ESP_LOGI(TAG, "%u web logins ended by the user directory", (unsigned)gone);
+        save_sessions_locked();
+    }
 }
 
 /* SHA-256 of a base64url token, false if it is not a well-formed token. */
@@ -174,8 +204,9 @@ esp_err_t auth_init(void)
         return ESP_FAIL;
     }
 
-    uint8_t buf[HUB_BLOB_MAX > AUTH_SESS_BLOB_MAX ? HUB_BLOB_MAX : AUTH_SESS_BLOB_MAX];
-    size_t len = sizeof(buf);
+    lock();
+    uint8_t *buf = s_blob;
+    size_t len = sizeof(s_blob);
     esp_err_t err = settings_get_blob(SETTINGS_NS_HUB, SETTINGS_KEY_HUB, buf, &len);
     if (err == ESP_OK && !hub_data_decode(buf, len, &s_hub)) {
         /* unknown schema (newer firmware?) or damaged: never overwrite it silently */
@@ -193,25 +224,36 @@ esp_err_t auth_init(void)
         memset(&s_hub, 0, sizeof(s_hub));
         s_hub_damaged = true;
     }
-    len = sizeof(buf);
+    len = sizeof(s_blob);
     if (settings_get_blob(SETTINGS_NS_HUB, SETTINGS_KEY_SESS, buf, &len) == ESP_OK &&
         !auth_sess_decode(buf, len, &s_sess)) {
         ESP_LOGW(TAG, "sessions unreadable, dropped");
         auth_sess_init(&s_sess);
     }
-    wipe(buf, sizeof(buf));
-    if (!s_hub.has_admin) {
-        auth_sess_init(&s_sess); /* no password, no session */
-    } else if (!s_hub.has_user) {
-        auth_sess_remove_role(&s_sess, AUTH_ROLE_USER);
+    wipe(s_blob, sizeof(s_blob));
+    if (trust_state() == TRUST_TRUSTED) {
+        /* a trusted light has no passwords: its web logins are those of the directory's users (blob version 2);
+           only a newer directory, a logout or the expiry ends them, never the missing hub password */
+        um_prune_locked();
+        ESP_LOGI(TAG, "trusted light: %u web logins of the user management", (unsigned)s_sess.count);
+    } else {
+        if (!s_hub.has_admin) {
+            auth_sess_init(&s_sess); /* no password, no session */
+        } else if (!s_hub.has_user) {
+            auth_sess_remove_role(&s_sess, AUTH_ROLE_USER);
+        }
+        ESP_LOGI(TAG, "admin password %s, user password %s, %u sessions", s_hub.has_admin ? "set" : "not set",
+                 s_hub.has_user ? "set" : "not set", (unsigned)s_sess.count);
     }
-    ESP_LOGI(TAG, "admin password %s, user password %s, %u sessions", s_hub.has_admin ? "set" : "not set",
-             s_hub.has_user ? "set" : "not set", (unsigned)s_sess.count);
+    unlock();
     return err;
 }
 
 auth_setup_t auth_setup_state(void)
 {
+    if (trust_state() == TRUST_TRUSTED) {
+        return AUTH_SETUP_DONE; /* the users of the user management log in; no admin set-up window */
+    }
     lock();
     const bool has_admin = s_hub.has_admin;
     const bool damaged = s_hub_damaged;
@@ -276,10 +318,121 @@ static auth_result_t book_attempt_locked(bool ok, const char *what, uint32_t *re
     return AUTH_ERR_WRONG;
 }
 
+/* Caller holds the lock. As book_attempt_locked() for a password checked against the directory of a trusted light:
+ * um_pw_check() compares the verifier with every user in constant time and counts in the same global lock. */
+static auth_result_t um_book_locked(const um_dir_plain_t *dir, const uint8_t ver[UM_VERIFIER_LEN], const char *what,
+                                    int *index, uint32_t *retry_s)
+{
+    uint32_t lock_s = 0;
+    switch (um_pw_check(&s_lockout, now_ms(), dir, ver, index, &lock_s)) {
+    case UM_PW_OK:
+        if (s_lock_saved) {
+            save_lock_locked();
+        }
+        return AUTH_OK;
+    case UM_PW_LOCKED:
+        if (retry_s != NULL) {
+            *retry_s = lock_s;
+        }
+        return AUTH_ERR_LOCKED;
+    case UM_PW_WRONG:
+    default:
+        break;
+    }
+    ESP_LOGW(TAG, "%s failed (%u in a row)", what, (unsigned)s_lockout.fails);
+    if (lock_s > 0) {
+        ESP_LOGW(TAG, "login locked for %u s", (unsigned)lock_s);
+        save_lock_locked();
+        if (retry_s != NULL) {
+            *retry_s = lock_s;
+        }
+        return AUTH_ERR_LOCKED;
+    }
+    return AUTH_ERR_WRONG;
+}
+
+/* One PBKDF2 with the directory's salt and iterations, then the lookup (trusted light). user receives the user. */
+static auth_result_t um_password_check(const char *password, const char *what, auth_um_user_t *user,
+                                       uint32_t *retry_s)
+{
+    lock();
+    const uint32_t remaining = auth_lock_remaining_s(&s_lockout, now_ms());
+    unlock();
+    if (remaining > 0) {
+        if (retry_s != NULL) {
+            *retry_s = remaining;
+        }
+        return AUTH_ERR_LOCKED;
+    }
+    um_dir_plain_t dir;
+    uint8_t salt[UM_SALT_LEN];
+    uint32_t iter = 0;
+    if (!trust_dir_copy(&dir, salt, &iter)) {
+        return AUTH_ERR_NO_ADMIN;
+    }
+    uint8_t ver[UM_VERIFIER_LEN];
+    const esp_err_t err = crypto_pbkdf2_sha256(password, strlen(password), salt, sizeof(salt), iter, ver, sizeof(ver));
+    auth_result_t res = AUTH_ERR_INTERNAL;
+    if (err == ESP_OK) {
+        int idx = -1;
+        lock();
+        res = um_book_locked(&dir, ver, what, &idx, retry_s);
+        unlock();
+        if (res == AUTH_OK) {
+            memcpy(user->id, dir.users[idx].id, UM_ID_LEN);
+            user->gen = dir.users[idx].gen;
+            user->role = dir.users[idx].role;
+        }
+    }
+    wipe(ver, sizeof(ver));
+    wipe(&dir, sizeof(dir));
+    return res;
+}
+
+auth_result_t auth_um_check(const char *password, auth_um_user_t *user, uint32_t *retry_s)
+{
+    if (retry_s != NULL) {
+        *retry_s = 0;
+    }
+    if (!auth_password_valid(password) || user == NULL) {
+        return AUTH_ERR_INVALID;
+    }
+    memset(user, 0, sizeof(*user));
+    const auth_result_t res = um_password_check(password, "password check (app)", user, retry_s);
+    if (res == AUTH_OK) {
+        ESP_LOGI(TAG, "password check (app) ok: %s", um_role_is_admin(user->role) ? "admin" : "user");
+    }
+    return res;
+}
+
+void auth_um_joined(void)
+{
+    lock();
+    const bool had = s_hub.has_admin || s_hub.has_user;
+    memset(&s_hub, 0, sizeof(s_hub));
+    s_hub_damaged = false;
+    const esp_err_t err = save_hub_locked(); /* the light's own passwords are gone for good */
+    auth_sess_init(&s_sess);
+    save_sessions_locked();
+    unlock();
+    ESP_LOGI(TAG, "joined the user management: the light's own passwords %s, web logins ended (%s)",
+             had ? "erased" : "were not set", esp_err_to_name(err));
+}
+
+void auth_um_directory_changed(void)
+{
+    lock();
+    um_prune_locked();
+    unlock();
+}
+
 auth_result_t auth_setup_admin(const char *password, char token[AUTH_TOKEN_STR_SIZE])
 {
     if (!auth_password_valid(password) || token == NULL) {
         return AUTH_ERR_INVALID;
+    }
+    if (trust_state() == TRUST_TRUSTED) {
+        return AUTH_ERR_UM_MANAGED;
     }
     const auth_setup_t st = auth_setup_state();
     if (st == AUTH_SETUP_DONE) {
@@ -321,6 +474,25 @@ auth_result_t auth_login(const char *password, auth_role_t *role, char token[AUT
     }
     if (!auth_password_valid(password) || role == NULL || token == NULL) {
         return AUTH_ERR_INVALID;
+    }
+    if (trust_state() == TRUST_TRUSTED) {
+        /* the users of the user management: an admin's password logs in as admin, a user's as user */
+        auth_um_user_t user;
+        auth_result_t res = um_password_check(password, "login", &user, retry_s);
+        auth_role_t r = AUTH_ROLE_USER;
+        if (res == AUTH_OK && !um_role_auth(user.role, &r)) {
+            res = AUTH_ERR_INTERNAL;
+        }
+        if (res == AUTH_OK) {
+            lock();
+            fix_time_locked();
+            res = new_session_user_locked(r, token, user.id, user.gen);
+            unlock();
+            *role = r;
+            ESP_LOGI(TAG, "login ok: %s of the user management", r == AUTH_ROLE_ADMIN ? "admin" : "user");
+        }
+        wipe(&user, sizeof(user));
+        return res;
     }
     lock();
     if (!s_hub.has_admin) {
@@ -423,13 +595,17 @@ bool auth_check(const char *token, auth_role_t *role)
     if (!token_hash(token, hash)) {
         return false;
     }
+    const bool trusted = trust_state() == TRUST_TRUSTED;
     lock();
     fix_time_locked();
     const int idx = auth_sess_find(&s_sess, hash, (int64_t)time(NULL), auth_time_valid());
     bool ok = false;
     if (idx >= 0) {
-        const auth_role_t r = (auth_role_t)s_sess.items[idx].role;
-        ok = s_hub.has_admin && (r == AUTH_ROLE_ADMIN || s_hub.has_user);
+        const auth_sess_t *se = &s_sess.items[idx];
+        const auth_role_t r = (auth_role_t)se->role;
+        /* trusted: only a login of a current user (a newer directory prunes the others as well) */
+        ok = trusted ? se->um && trust_user_current(se->user, se->user_gen, NULL)
+                     : !se->um && s_hub.has_admin && (r == AUTH_ROLE_ADMIN || s_hub.has_user);
         if (ok && role != NULL) {
             *role = r;
         }
@@ -460,6 +636,9 @@ auth_result_t auth_set_password(auth_role_t role, const char *password, char new
 {
     if (!auth_password_valid(password) || role > AUTH_ROLE_USER || (role == AUTH_ROLE_ADMIN && new_token == NULL)) {
         return AUTH_ERR_INVALID;
+    }
+    if (trust_state() == TRUST_TRUSTED) {
+        return AUTH_ERR_UM_MANAGED;
     }
     lock();
     if (!s_hub.has_admin) {
@@ -526,6 +705,9 @@ auth_result_t auth_set_admin_from_phone(const char *password, bool *changed)
     if (!auth_password_valid(password)) {
         return AUTH_ERR_INVALID;
     }
+    if (trust_state() == TRUST_TRUSTED) {
+        return AUTH_ERR_UM_MANAGED;
+    }
     lock();
     if (s_hub_damaged) {
         unlock();
@@ -580,6 +762,9 @@ auth_result_t auth_set_admin_from_phone(const char *password, bool *changed)
 
 auth_result_t auth_clear_user(void)
 {
+    if (trust_state() == TRUST_TRUSTED) {
+        return AUTH_ERR_UM_MANAGED;
+    }
     lock();
     if (!s_hub.has_admin) {
         unlock();

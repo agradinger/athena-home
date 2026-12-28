@@ -25,6 +25,7 @@
 #include "phones.h"
 #include "settings.h"
 #include "status_led.h"
+#include "trust.h"
 #include "web.h"
 #include "weblog.h"
 
@@ -93,6 +94,10 @@ void app_main(void)
     err = hub_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "hub init: %s", esp_err_to_name(err));
+    }
+    err = trust_init(); /* before auth_init: a trusted light keeps the web logins of directory users */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "user management init: %s", esp_err_to_name(err));
     }
     err = auth_init();
     if (err != ESP_OK) {

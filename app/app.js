@@ -1,12 +1,14 @@
-// App shell: views, pairing flow and the light screen. Bluetooth details live in lib/ble.js,
-// the protocol in lib/client.js, the controls in ui.js (window.OLUI).
+// App shell: views, pairing flow, the light screen and the user management (account, users). Bluetooth details live
+// in lib/ble.js, the protocol in lib/client.js, the user management in lib/um.js, the controls in ui.js (window.OLUI).
 
-import { bleReason, bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, rssiOf, waitForAdvertisement, watchAll, watchingWorks } from "./lib/ble.js";
-import { GATEWAY_SETTINGS, gatewayRequester } from "./lib/gateway.js";
+import { bleReason, bleSupported, chooseGateway, chooseGatewayNamed, chooseLight, chooseLightOrGateway, connect, findLight, forgetLight, rssiOf, rssiSince, waitForAdvertisement, watchAll, watchingWorks } from "./lib/ble.js";
+import { fromB64url } from "./lib/bytes.js";
+import { UM_SETUP_TEXT, checkGatewayUm, gatewayRequester, gatewaySettings } from "./lib/gateway.js";
 import { PAIR_TIMEOUT_MS, PairingRun } from "./lib/pairing.js";
 import { layout } from "./lib/patterns.js";
-import { GATEWAY_ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, homeList, lanFresh, orderGateways, routeThrough } from "./lib/route.js";
-import { LEGACY, adoptGateway, deleteGateway, deleteLight, gatewaysToDrop, listGateways, listLights, putLight } from "./lib/store.js";
+import { GATEWAY_ADVERT_WAIT_MS, Router, SHORT_CONNECT_MS, homeList, lanFresh, orderGateways, routeThrough, routeVia } from "./lib/route.js";
+import { LEGACY, adoptGateway, deleteAccount, deleteGateway, deleteLight, deletePendingDrop, gatewaysToDrop, getAccount, listGateways, listLights, listPendingDrops, putAccount, putLight, putPendingDrop } from "./lib/store.js";
+import { FLAGS, FLAG_STEPS, SIGNED_OUT_CODES, UmError, accountAfter, accountItems, accountKey, devicesCut, devicesOf, dropPending, lockedText, needsRenew, pinCheck, relayText, routeAuth, setupUsers, signIn, tokenPassed, tokenRefusal, tokenRole, tokenSessionOnce, trustSteps, tryGateways, umCall, usersSettings } from "./lib/um.js";
 import { ManifestCache, Updater, checkText, fetchManifest, updateHint, versionText } from "./lib/update.js";
 
 const OLUI = window.OLUI;
@@ -31,7 +33,15 @@ const MESSAGES = {
   send_failed: "Sending to the light failed. Please try again.",
   internal: "The light had a problem. Please try again.",
   // Same wording as the light's own message (main/olp_link.c)
-  ble_only: "Pairing works only over Bluetooth, next to the light.",
+  ble_only: "Pairing works only over Bluetooth, next to the light or through a gateway's Bluetooth relay.",
+  // user management on the light (the app's wording; it wins over the light's own in main/trust.c)
+  um_managed: "Users are managed in the Athena Home app.",
+  not_trusted: "This light is not set up for your users yet. An admin can tap \"Trust this light\" on it.",
+  not_joined: "Setting up this light was not finished. An admin can tap \"Trust this light\" again.",
+  wrong_um: "This light belongs to a different set of users. Reset it, then set it up again.",
+  um_exists: "This light belongs to a different set of users. Reset it first (Settings → Reset).",
+  bad_token: "The sign-in is not valid for this light. Please sign in again.",
+  expired: "The sign-in has expired. Please sign in again.",
   // firmware update (main/fw.c words its own reasons; these are the fallbacks)
   not_newer: "The light already runs this version or a newer one.",
   bad_signature: "The update's signature is not valid. Nothing was changed.",
@@ -54,13 +64,37 @@ const GATEWAY_MESSAGES = {
   // Same wording as the gateway's own messages (devices/gateway/firmware/main/setup.c)
   locked: "Unplug the gateway, plug it in again, then change Wi-Fi within 10 minutes.",
   too_far: "Hold the phone closer to the gateway.",
+  // user management (devices/gateway/firmware/main/um.c, route.c)
+  pair_forbidden: "Sign in as admin to add a light through the gateway.",
+  no_um: "No users are set up on this gateway. Use the gateway where you set them up.",
+  no_time: "The gateway does not know the time yet. Check its Wi-Fi and try again in a minute.",
+  bad_nonce: "Please try again.",
+  bad_token: "The sign-in is not valid. Please sign in again.",
+  bad_mac: "The gateway could not check the request. Please try again.",
+  expired: "Please sign in again.",
 };
+// Errors of the user management: its own words where it has them (UmError, or the gateway's message for um.* and
+// relay refusals, which differ by op: "locked" of a sign-in is not the Wi-Fi lock), else the usual texts.
+const UM_TEXTS = {
+  password_taken: "Another user already has this password.",
+  last_admin: "There must always be one admin. Make another user an admin first.",
+  um_foreign: "This gateway does not belong to your users. If they were set up again, sign out and sign in.",
+};
+const umText = (e) =>
+  lockedText(e) ||
+  (e && UM_TEXTS[e.code]) ||
+  (e && (e instanceof UmError || e.source === "gateway") && typeof e.message === "string" && e.message && e.message !== e.code ? e.message : errText(e));
 const errText = (e) =>
   (e && e.source === "gateway" && GATEWAY_MESSAGES[e.code]) || (e && MESSAGES[e.code]) || (e && e.message) || (e && e.code) || String(e);
 const TRANSPORT_CODES = new Set(["send_failed", "timeout", "disconnected"]);
 const RESTART_WAIT_MS = 20000; // a reply with restart: true, then reconnect
 const roleName = (light) => (light.role === "admin" ? "Admin" : "User");
-const subText = (light, via) => roleName(light) + (via ? " · via gateway" : " · Bluetooth");
+const roleText = (role) => (role === "admin" ? "admin" : "user");
+// sess: the light screen's session {role, token, relay, gatewayHello} (a token session's role comes from the token)
+const roleOf = (light, sess) => (sess && sess.role) || light.role;
+const subText = (light, via, sess) =>
+  (roleOf(light, sess) === "admin" ? "Admin" : "User") + (via ? (sess && sess.relay ? " · via gateway (Bluetooth)" : " · via gateway") : " · Bluetooth");
+const hasOp = (hello, op) => !!hello && Array.isArray(hello.ops) && hello.ops.includes(op);
 // direct or via a gateway, by signal strength; remembers for the page session which gateway worked
 const router = new Router({ find: findLight, waitForAdvertisement, connect, rssiOf });
 const HOME_WATCH_MS = 5000; // the home list watches the advertisements this long
@@ -86,6 +120,9 @@ let homeLast = null; // the last renderHome() arguments: drawn again once the ma
 let fwUi = null; // the Firmware card on the light screen: {updater, destroy}
 let fwRun = null; // a running update of the light screen: {kind: "wifi" | "bluetooth"}; a drop does not go home then
 let fwPending = null; // {dev_id, version}: the update we wait for; the next hello tells whether it is installed
+let account = null; // the user management account of this phone (lib/store.js), or null: signed out
+let accountUi = null; // the Account card on the home screen
+let usersUi = null; // the Users card
 // the published manifest for the home tile hint: at most every 30 minutes, no light is connected for it
 const manifests = new ManifestCache(() => fetchManifest());
 
@@ -119,6 +156,7 @@ function hangUp() {
   if (ui) { ui.destroy(); ui = null; }
   if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
   if (gatewayUi) { gatewayUi.destroy(); gatewayUi = null; }
+  if (usersUi) { usersUi.destroy(); usersUi = null; }
   destroyFirmware();
   fwRun = null;
   if (sender) { sender.cancel(); sender = null; }
@@ -141,6 +179,8 @@ async function goHome(message, isErr, opts = {}) {
   $("home_msg").textContent = "";
   showView("home");
   if (opts.fresh) homeAt = Date.now();
+  await loadAccount();
+  if (flow !== flowId) return;
   await refreshHome(flow);
 }
 
@@ -166,7 +206,7 @@ async function refreshHome(flow) {
   if (!lights.length && !gateways.length) homeLost = false;
   const look = Date.now() - homeAt >= HOME_REFRESH_MS && (lights.length > 0 || gateways.length > 0);
   renderHome(lights, gateways, look, "");
-  if (lights.some((l) => l.role === "admin" && l.fw_app === true)) {
+  if (homeLights(lights).some((l) => l.role === "admin" && l.fw_app === true)) {
     manifests.get().then(() => {
       if (flow === flowId && homeLast && !document.querySelector('section[data-view="home"]').hidden) renderHome(...homeLast);
     });
@@ -234,6 +274,7 @@ async function snapshot(device, gw, live) {
     const d = await c.gatewayRequest("gateway.lan", {});
     if (!live()) return;
     keepLan(d);
+    if (account && h.um) await syncAccount(c, h).catch(() => {}); // renewal and the device list, never in the way
   } finally {
     if (c) c.disconnect();
   }
@@ -254,13 +295,31 @@ function setHomeStatus(text) {
   $("home_status").hidden = !text;
 }
 
+// The lights of the home list: the paired ones (a light of the device list shows the account's role) and the lights
+// of the user management's device list this phone never paired ({um: true}, kept in the account row). Each row
+// carries the object openLight() takes (row): the stored one, never a copy with the account's role.
+function homeLights(lights) {
+  if (!account) return lights.map((l) => ({ ...l, row: l }));
+  const role = tokenRole(account);
+  const devs = new Set(account.devices.map((d) => d.dev));
+  const out = lights.map((l) => ({ ...l, role: devs.has(l.dev_id) ? role : l.role, row: l }));
+  const paired = new Set(lights.map((l) => l.dev_id));
+  for (const d of account.devices) {
+    if (paired.has(d.dev)) continue;
+    const row = { dev_id: d.dev, name: d.name, ble_id: d.ble_id || "", role, fw: d.fw, fw_app: d.fw_app, um: true };
+    out.push({ ...row, row });
+  }
+  return out;
+}
+
 // Tiles of the home list, the gateway list and the Reconnect banner. checking: the search still runs.
 function renderHome(lights, gateways, checking, status) {
   homeLast = [lights, gateways, checking, status];
   setHomeStatus(checking ? $("home_status").textContent : status);
+  renderAccount(gateways);
   const box = $("tiles");
   box.replaceChildren();
-  const rows = homeList(lights, lan, rssiOf, { checking, watching: watchingWorks() });
+  const rows = homeList(homeLights(lights), lan, rssiOf, { checking, watching: watchingWorks() });
   for (const r of rows) {
     const t = document.createElement("button");
     t.type = "button";
@@ -275,13 +334,15 @@ function renderHome(lights, gateways, checking, status) {
       const reach = REACH[r.reach] ? " · " + REACH[r.reach] : "";
       const hint = updateHint(r.light, r.lan, manifests.value) ? " · Update available" : "";
       st.textContent = roleName(r.light) + reach + (r.old ? " · update the light to use a gateway" : "") + hint;
-      t.onclick = () => openLight(r.light);
+      t.onclick = () => openLight(r.light.row);
     } else {
       t.dataset.newDev = r.dev;
       n.textContent = r.name;
-      st.textContent = (r.near ? "New · near the gateway · pair it next to the light" : "New · pair it next to the light") +
+      // a signed-in admin adds it through the gateway's relay (no need to stand at the light); else next to it
+      const viaGateway = isAdmin() && !r.old;
+      st.textContent = (viaGateway ? "New · add it through the gateway" : "New · pair it next to the light") +
         (r.old ? " · update the light to use a gateway" : "");
-      t.onclick = addLight; // pairing is always direct: the chooser, next to the light
+      t.onclick = viaGateway ? () => addThroughGateway(r.dev, r.name) : addLight;
     }
     t.append(n, st);
     box.append(t);
@@ -366,6 +427,544 @@ async function reconnect() {
     if (c) c.disconnect();
   }
   if (flow === flowId) goHome(message, isErr, { fresh });
+}
+
+/* ---------------------------------------------------------------- user management (lib/um.js) */
+
+const nowS = () => Math.floor(Date.now() / 1000);
+const isAdmin = () => !!account && account.user.role === "admin";
+const gatewayError = (e) => (e instanceof UmError || (e && e.source === "gateway") ? e : null);
+
+async function loadAccount() {
+  try {
+    account = (await getAccount()) || null;
+  } catch (e) {
+    account = null;
+  }
+  return account;
+}
+
+async function saveAccount(next) {
+  await putAccount(next);
+  account = (await getAccount()) || null;
+}
+
+// Sign-out on this phone: the account (token and key) is deleted, so every role of it ends at once. Each light that
+// is not trusted and where this phone is a paired admin phone gets auth.drop at its next connection (pending_drop).
+async function signOutHere() {
+  let lights = [];
+  try {
+    lights = await listLights();
+  } catch (e) {
+    lights = [];
+  }
+  for (const l of lights) if (l.role === "admin" && !l.trusted) await putPendingDrop(l.dev_id).catch(() => {});
+  await deleteAccount();
+  account = null;
+}
+
+// A refusal of the authority or a light that means "sign in again": sign out, and say so.
+async function signedOut(e) {
+  if (!e || !SIGNED_OUT_CODES.has(e.code) || !account) return false;
+  await signOutHere().catch(() => {});
+  return true;
+}
+const signInAgain = () => new UmError("auth_required", "Please sign in again.");
+
+/* A connection to a gateway for the user management: the stored gateways strongest first (none found: the chooser),
+ * its gateway.hello kept like every other. Resolves with {c, h, gw}. opts.watch: watch its advertisement first (a
+ * fresh RSSI for the sign-in). */
+async function gatewayConnection(opts = {}) {
+  if (homeRun) { homeRun.ctrl.abort(); homeRun = null; }
+  let gateways = [];
+  try {
+    gateways = await listGateways();
+  } catch (e) {
+    gateways = [];
+  }
+  let c = null;
+  let device = null;
+  let gw = null;
+  let last = null;
+  let seen = null; // the answer of the last advertisement wait (the sign-in's RSSI proof)
+  let since = 0; // when that wait started
+  for (const g of orderGateways(gateways, rssiOf, null)) {
+    const f = await findLight(g.ble_id);
+    if (!f) continue;
+    since = Date.now();
+    seen = opts.watch || !f.cached ? await waitForAdvertisement(f.device, GATEWAY_ADVERT_WAIT_MS) : null;
+    try {
+      c = await connect(f.device, { profile: "gateway", connectTimeoutMs: SHORT_CONNECT_MS });
+      device = f.device;
+      gw = g;
+      break;
+    } catch (e) {
+      last = e;
+    }
+  }
+  if (!c) {
+    try {
+      device = await chooseGateway();
+    } catch (e) {
+      if (e.name === "NotFoundError") throw new Error(last ? "No gateway answered: " + (bleReason(last) || errText(last)) : "No gateway picked.");
+      throw new Error("No gateway found nearby. Add a gateway, or try again near one.");
+    }
+    since = Date.now();
+    seen = await waitForAdvertisement(device, GATEWAY_ADVERT_WAIT_MS); // also after the chooser: a fresh RSSI
+    c = await connect(device, { profile: "gateway" });
+  }
+  try {
+    const h = await c.gatewayHello();
+    try {
+      gw = await keepGateway(device, h, gw && gw.name);
+    } catch (e) {
+      gw = gw || { id: LEGACY + device.id, ble_id: device.id, name: device.name || "Gateway" };
+    }
+    return { c, h, gw, device, seen, since };
+  } catch (e) {
+    c.disconnect();
+    throw e;
+  }
+}
+
+// fn(c, hello, gw, {device, seen, since}) on a gateway connection (gatewayConnection) that ends afterwards.
+async function withGateway(fn, opts = {}) {
+  const { c, h, gw, device, seen, since } = await gatewayConnection(opts);
+  try {
+    return await fn(c, h, gw, { device, seen, since });
+  } finally {
+    c.disconnect();
+  }
+}
+
+// The checked um of a gateway's hello against the pinned pk_um (lib/gateway.js).
+const umOf = (h) => checkGatewayUm(h, account.pk_um);
+
+// Renewal whenever the app talks to the authority: a token with less than 30 days left, or a newer directory there.
+// A refused renewal signs out (throws "Please sign in again.").
+async function freshen(c, um, force = false) {
+  if (!account || (!force && !needsRenew(account, nowS(), um.seq))) return;
+  try {
+    await saveAccount(accountAfter(account, await umCall(c, um, account, "renew")));
+  } catch (e) {
+    if (await signedOut(e)) throw signInAgain();
+    if (force) throw e;
+  }
+}
+
+// Renew now (a light refused the token): on this gateway connection ({c, hello}) or the nearest gateway.
+async function renewNow(on) {
+  const run = async (c, h) => freshen(c, await umOf(h), true);
+  if (on) await run(on.c, on.hello);
+  else await withGateway(run);
+}
+
+// The device list into the account row, keeping what the app learnt of each light (Bluetooth id, version).
+async function saveDevices(list) {
+  const old = new Map(account.devices.map((d) => [d.dev, d]));
+  await saveAccount({ ...account, devices: list.map((d) => ({ ...(old.get(d.dev) || {}), ...d })) });
+}
+
+// Renewal and the device list on a gateway connection the app has anyway (the home list's gateway.lan).
+async function syncAccount(c, h) {
+  try {
+    const um = await umOf(h);
+    await freshen(c, um);
+    const list = await umCall(c, um, account, "device.list");
+    await saveDevices(devicesOf(list));
+    if (devicesCut(list)) cutNote();
+  } catch (e) {
+    if ((await signedOut(e)) || !account) toast("Please sign in again.", true); // freshen signed out already
+    throw e;
+  }
+}
+
+// device.list did not fit one answer: say it once per page session.
+let cutSaid = false;
+function cutNote() {
+  if (cutSaid) return;
+  cutSaid = true;
+  toast("Some of your lights are missing here: the list is too long for the gateway to send at once.", true);
+}
+
+// The help when the phone cannot measure a gateway's signal (no pin without it): the browser flag with Copy buttons
+// and three steps. A web page cannot open chrome:// or edge:// pages itself.
+function showFlagHelp(show) {
+  const box = $("flag_help");
+  box.replaceChildren();
+  box.hidden = !show;
+  if (!show) return;
+  const h = document.createElement("h2");
+  h.textContent = "Let the browser measure the signal";
+  const why = document.createElement("div");
+  why.className = "muted";
+  why.textContent = "The first sign-in needs the phone near the gateway, and this browser cannot measure its signal yet. Turn on this setting:";
+  box.append(h, why);
+  for (const f of FLAGS) {
+    const row = document.createElement("div");
+    row.className = "flag-row";
+    const lab = document.createElement("div");
+    lab.className = "muted";
+    lab.textContent = f.label;
+    const code = document.createElement("input");
+    code.type = "text";
+    code.readOnly = true;
+    code.value = f.address;
+    code.setAttribute("aria-label", f.label);
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "chip";
+    copy.textContent = "Copy";
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(f.address);
+        toast("Copied. Paste it into the address bar.");
+      } catch (e) {
+        code.focus();
+        code.select(); // no clipboard access: selected, copy it by hand
+        toast("Select and copy the address by hand.", true);
+      }
+    };
+    row.append(lab, code, copy);
+    box.append(row);
+  }
+  const steps = document.createElement("ol");
+  for (const t of FLAG_STEPS) {
+    const li = document.createElement("li");
+    li.textContent = t;
+    steps.append(li);
+  }
+  box.append(steps);
+}
+
+// The Account card on the home screen (drawn by OLUI.renderSettings): signed out "Sign in" with the password only;
+// signed in "Signed in as <name> · <role>", Change password, Users (admins) and Sign out. Shown once a gateway is
+// kept or an account exists.
+let accountShown = null; // what the card shows: drawn again only when that changes (never while the user types)
+function renderAccount(gateways) {
+  const box = $("account_box");
+  const show = !!account || !!(gateways && gateways.length);
+  const key = !show ? "" : account ? [account.user.id, account.user.name, account.user.role].join("|") : "out";
+  if (key === accountShown && (!show || accountUi)) return;
+  accountShown = key;
+  if (accountUi) { accountUi.destroy(); accountUi = null; }
+  box.hidden = !show;
+  if (!show) return;
+  const items = accountItems(account);
+  try {
+    accountUi = OLUI.renderSettings(box, { settings: 1, groups: [{ id: "account", label: "Account", role: "admin", items }] }, {
+      role: "admin",
+      request: accountRequest,
+      errText: umText,
+    });
+  } catch (e) {
+    box.hidden = true;
+  }
+}
+
+// The account card changed (signed in or out): draw home again from what it shows.
+const accountChanged = () => setTimeout(() => { if (homeLast && !document.querySelector('section[data-view="home"]').hidden) renderHome(...homeLast); }, 0);
+
+async function accountRequest(op, args) {
+  if (op === "account.info") {
+    return {
+      text: account
+        ? "Signed in as " + account.user.name + " · " + roleText(account.user.role)
+        : "Not signed in. Sign in with your password near a gateway: your lights then show on every phone you sign in on.",
+    };
+  }
+  if (op === "account.sign_in") {
+    const password = args && typeof args.password === "string" ? args.password : "";
+    const r = await withGateway(async (c, h, gw, m) => {
+      // the pin needs proof: the phone itself measured this gateway just now (lib/um.js pinCheck)
+      const pin = pinCheck({ seen: m.seen, watching: watchingWorks(), rssi: m.seen === true ? rssiSince(m.device.id, m.since) : null });
+      showFlagHelp(!pin.ok && pin.code === "cannot_measure");
+      if (!pin.ok) {
+        throw new UmError(pin.code, pin.code === "too_far"
+          ? "Hold the phone close to " + gw.name + " for the sign-in."
+          : pin.code === "no_signal"
+            ? "The phone did not hear " + gw.name + " just now. Hold it close to the gateway and try again."
+            : "This browser cannot measure the gateway's signal, which the sign-in needs. See below how to turn it on.");
+      }
+      const um = await checkGatewayUm(h, null); // a new sign-in pins pk_um of this gateway's hello
+      const acc = await signIn(c, um, password, await accountKey());
+      let devices = [];
+      try {
+        const list = await umCall(c, um, acc, "device.list");
+        devices = devicesOf(list);
+        if (devicesCut(list)) cutNote();
+      } catch (e) {
+        devices = []; // the home list asks again
+      }
+      await saveAccount({ ...acc, devices });
+      return { message: "Signed in as " + account.user.name + " · " + roleText(account.user.role) + "." };
+    }, { watch: true });
+    accountChanged();
+    return r;
+  }
+  if (!account) throw signInAgain();
+  if (op === "account.password") {
+    const password = args && typeof args.password === "string" ? args.password : "";
+    return withGateway(async (c, h) => {
+      const um = await umOf(h);
+      await freshen(c, um);
+      try {
+        await saveAccount(accountAfter(account, await umCall(c, um, account, "user.set_password", { id: account.user.id, password })));
+      } catch (e) {
+        if (await signedOut(e)) { accountChanged(); throw signInAgain(); }
+        throw e;
+      }
+      return { message: "Password changed. This phone stays signed in; your other phones are signed out." };
+    });
+  }
+  if (op === "account.users") {
+    openUsers();
+    return { message: "" };
+  }
+  if (op === "account.sign_out") {
+    await signOutHere();
+    accountChanged();
+    return { message: "Signed out." };
+  }
+  throw new Error("Unknown op " + op);
+}
+
+// "Set up users" on the gateway card: um.setup makes this gateway the authority and this phone its first admin.
+async function setUpUsersHere(c, gw, args) {
+  const name = args && typeof args.name === "string" ? args.name : "";
+  const password = args && typeof args.password === "string" ? args.password : "";
+  let acc;
+  try {
+    const h = await c.gatewayHello(); // fresh: its idk, and still no user management
+    if (h.um) throw new UmError("um_exists", "Users are already set up on this gateway. Sign in instead.");
+    acc = await setupUsers(c, h, name, password, await accountKey());
+  } catch (e) {
+    const g = gatewayError(e);
+    throw g ? new UmError(g.code, g.message) : e;
+  }
+  await saveAccount({ ...acc, devices: [] });
+  setTimeout(async () => {
+    if (client !== c) return;
+    try {
+      showGateway(c, gw, await c.gatewayHello()); // the card without Set up users
+    } catch (e) {
+      // the card stays; the connection's own drop goes home
+    }
+  }, 1500);
+  return { message: "Users are set up. You are signed in as " + account.user.name + " · admin." };
+}
+
+/* The Users card (admins): one card per user (Rename, Set password, Make admin / Make user, Remove; demoting and
+ * removing ask first) and Add a user. Runs on one gateway connection, which is the app's connection meanwhile. */
+async function openUsers() {
+  if (!isAdmin()) return;
+  const flow = ++flowId;
+  busy("Connecting to the gateway…");
+  hangUp();
+  try {
+    const { c, h } = await gatewayConnection();
+    if (flow !== flowId) {
+      c.disconnect();
+      return;
+    }
+    adopt(c); // the app's connection while the card shows: leaving it (or a drop) goes home and ends it
+    const um = await umOf(h);
+    await freshen(c, um);
+    await showUsers(c, um, flow);
+  } catch (e) {
+    if (flow === flowId) goHome(umText(e), true);
+  }
+}
+
+async function showUsers(c, um, flow) {
+  const d = await umCall(c, um, account, "user.list");
+  if (flow !== flowId || client !== c) return;
+  const users = d && Array.isArray(d.users) ? d.users.filter((u) => u && typeof u.id === "string" && typeof u.name === "string") : [];
+  if (usersUi) { usersUi.destroy(); usersUi = null; }
+  const groups = usersSettings(users, account.user.id).groups;
+  const again = () => setTimeout(() => { if (flow === flowId && client === c) showUsers(c, um, flow).catch((e) => toast(umText(e), true)); }, 0);
+  const call = async (op, args) => {
+    try {
+      const r = await umCall(c, um, account, op, args);
+      await saveAccount(accountAfter(account, r));
+      return r;
+    } catch (e) {
+      if (await signedOut(e)) { goHome("Please sign in again.", true); throw signInAgain(); }
+      throw e;
+    }
+  };
+  const request = async (op, args) => {
+    const m = /^users\.(rename|password|role|remove)\.([0-9]+)$/.exec(op);
+    if (op === "users.add") {
+      const role = String((args && args.role) || "").trim().toLowerCase() || "user";
+      if (role !== "user" && role !== "admin") throw new Error("Role: user or admin.");
+      await call("user.add", { name: args.name, password: args.password, role });
+      toast("Added " + args.name + ".");
+      again();
+      return { message: "" };
+    }
+    if (!m || !users[Number(m[2])]) throw new Error("Unknown op " + op);
+    const u = users[Number(m[2])];
+    const self = !!account && u.id === account.user.id;
+    if (m[1] === "rename") {
+      await call("user.rename", { id: u.id, name: args.name });
+      toast("Renamed.");
+    } else if (m[1] === "password") {
+      await call("user.set_password", { id: u.id, password: args.password });
+      toast(self ? "Password changed. This phone stays signed in." : "Password set. " + u.name + " signs in again with it.");
+    } else if (m[1] === "role") {
+      await call("user.set_role", { id: u.id, role: u.role === "admin" ? "user" : "admin" });
+      if (self) await freshen(c, um, true); // the new role at once
+      toast(u.name + " is " + (u.role === "admin" ? "a user" : "an admin") + " now.");
+      if (self && !isAdmin()) { goHome("You are a user now."); return { message: "" }; }
+    } else {
+      await call("user.remove", { id: u.id });
+      if (self) { await signOutHere(); goHome("You removed yourself and are signed out."); return { message: "" }; }
+      toast("Removed " + u.name + ".");
+    }
+    again();
+    return { message: "" };
+  };
+  $("users_sub").textContent = users.length + (users.length === 1 ? " user" : " users");
+  showView("users");
+  usersUi = OLUI.renderSettings($("users_box"), { settings: 1, groups }, { role: "admin", request, errText: umText });
+}
+
+/* Add a light through a gateway (a signed-in admin; the light in its pairing window and heard by a gateway): a relay
+ * with auth (um.nonce, gateway.route {dev, via: "ble", auth}), pairing (compare the picture with the light's matrix),
+ * then um.trust, device.add and um.join on the same gateway connection. */
+async function addThroughGateway(dev, name) {
+  if (!isAdmin()) return;
+  const flow = ++flowId;
+  busy("Connecting to the gateway…");
+  hangUp();
+  let gateways = [];
+  try {
+    gateways = await listGateways();
+  } catch (e) {
+    gateways = [];
+  }
+  let last = null; // the last gateway that could not be connected (no other error came)
+  let r;
+  try {
+    // lib/um.js tryGateways: a gateway that does not hear the light (skipGateway) goes on to the next
+    r = await tryGateways(orderGateways(gateways, rssiOf, router.memory.get(dev) || null), async (g) => {
+      const f = await findLight(g.ble_id);
+      if (flow !== flowId) return true;
+      if (!f) return false;
+      if (!f.cached) await waitForAdvertisement(f.device, GATEWAY_ADVERT_WAIT_MS);
+      if (flow !== flowId) return true;
+      let c;
+      try {
+        c = await connectTo(f.device, flow, { profile: "gateway", connectTimeoutMs: SHORT_CONNECT_MS });
+      } catch (e) {
+        if (e.code === "cancelled") return true;
+        last = e;
+        return false;
+      }
+      try {
+        await pairThrough(c, f.device, g, dev, name, flow);
+      } catch (e) {
+        hangUp(); // this gateway's connection: the next one starts afresh
+        throw e;
+      }
+      return true;
+    });
+  } catch (e) {
+    if (e && e.code === "cancelled") return;
+    if (flow === flowId) goHome(relayText(e, true) || umText(e), true); // always over a relay here
+    return;
+  }
+  if (r.done || flow !== flowId) return;
+  const why = r.error || last;
+  goHome(why ? umText(why) : "No gateway found nearby. Tap the gateway on the home screen once, then try again.", true);
+}
+
+// One gateway of addThroughGateway (c: its connection, device: its Bluetooth device): the relay with auth, the light's pairing picture, and on a
+// match the session, um.trust, device.add and um.join (trustLight).
+async function pairThrough(c, device, g, dev, name, flow) {
+  busy("Asking " + g.name + " to reach " + name + " over its Bluetooth…");
+  const { hello: gh } = await routeThrough(c, dev, () => flow === flowId, {
+    via: "ble",
+    auth: async (h) => {
+      const um = await umOf(h);
+      await freshen(c, um);
+      return routeAuth(c, um, account, dev, "ble");
+    },
+  });
+  let gw = g;
+  try {
+    gw = await keepGateway(device, gh, g.name);
+  } catch (e) {
+    gw = g;
+  }
+  if (flow !== flowId) return;
+  router.remember(dev, gw.id);
+  const hello = await c.hello();
+  if (flow !== flowId) return;
+  if (!hello.dev || hello.dev.id !== dev) throw new Error("The gateway reached a different light. Please try again.");
+  if (!hasOp(hello, "um.trust")) throw new Error("The light's software is too old for this. Update it next to the light first.");
+  if (!hello.pairing || !hello.pairing.open) throw Object.assign(new Error(MESSAGES.pairing_closed), { code: "pairing_closed" });
+  busy("Preparing the picture…");
+  pairRun = new PairingRun(c, dev);
+  const sas = await pairRun.start();
+  if (flow !== flowId) return;
+  showPairing(hello, sas, "", c, async (light) => {
+    await c.startSession(light.phone_id, light.key);
+    await trustLight(c, light, gw, { relay: true, gatewayHello: gh }, "Added " + light.name + ". Set its Wi-Fi in Settings → Wi-Fi.");
+  });
+}
+
+// "Trust this light" on the light screen: a light paired the old way, this phone its admin phone, a signed-in admin.
+function showTrust(c, light, hello, via, sess) {
+  if (!isAdmin() || sess.token || light.um || light.role !== "admin" || !hasOp(hello, "um.trust")) return;
+  if (hello.um && hello.um.seq > 0) return; // trusted (by ours, or another user management: reset its accounts first)
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.trust = "";
+  const h = document.createElement("h2");
+  h.textContent = "Users";
+  const text = document.createElement("div");
+  text.className = "muted";
+  text.textContent = "Trust this light: every signed-in user can then open it, admins as admin. " +
+    "The light's own admin and user passwords are removed.";
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "btn";
+  b.textContent = "Trust this light";
+  b.onclick = () => trustLight(c, light, via, sess, "Trusted " + light.name + ".");
+  card.append(h, text, b);
+  const reset = $("settings_box").querySelector('[data-group="reset"]');
+  $("settings_box").insertBefore(card, reset);
+}
+
+/* um.trust on the light (a sealed admin session), device.add at the authority (this connection's gateway, else the
+ * nearest) and um.join on the light; then the light opens again with the token. */
+async function trustLight(c, light, via, link, done) {
+  const flow = flowId;
+  busy("Setting up " + light.name + " for your users…");
+  try {
+    const addDevice = (pkD) => {
+      const add = async (gc, h) => {
+        const um = await umOf(h);
+        await freshen(gc, um);
+        return umCall(gc, um, account, "device.add", { dev: light.dev_id, name: light.name, pk_d: pkD });
+      };
+      return via && link && link.gatewayHello ? add(c, link.gatewayHello) : withGateway(add);
+    };
+    // lib/um.js trustSteps: um.trust, device.add, um.join; the account row after it
+    await saveAccount(await trustSteps({ light, account, request: (op, args) => c.request(op, args), addDevice }));
+    light.role = "user"; // the light made its paired phones user phones; admin now comes from the token
+    light.trusted = true;
+    await putLight(light);
+    if (flow !== flowId) return;
+    hangUp();
+    toast(done);
+    openLight(light);
+  } catch (e) {
+    if (await signedOut(e)) { if (flow === flowId) goHome("Please sign in again.", true); return; }
+    if (flow === flowId) goHome(umText(e), true);
+  }
 }
 
 /* ---------------------------------------------------------------- gateways */
@@ -467,13 +1066,22 @@ function showGateway(c, gw, hello) {
   $("gateway_peers").hidden = true;
   showView("gateway");
   let card = null;
-  const request = gatewayRequester(c, { hello, onStatus: () => { if (card) card.refresh(["gw_status"]); } });
+  const base = gatewayRequester(c, { hello, onStatus: () => { if (card) card.refresh(["gw_status"]); } });
+  // "Set up users": only while the gateway has no user management (and can take one) and this phone no account
+  const withSetup = !!hello && typeof hello.idk === "string" && !hello.um && !account;
+  const request = async (op, args) => {
+    if (op === "gateway.um.info") return { text: UM_SETUP_TEXT };
+    if (op === "gateway.um.setup") return setUpUsersHere(c, gw, args);
+    return base(op, args);
+  };
   try {
-    card = gatewayUi = OLUI.renderSettings($("gateway_box"), GATEWAY_SETTINGS, {
+    card = gatewayUi = OLUI.renderSettings($("gateway_box"), gatewaySettings(withSetup), {
       role: "admin",
       request,
-      // "busy" and "bad_request" carry the gateway's own reason (scan not possible, password rules)
-      errText: (e) => (e && (e.code === "busy" || e.code === "bad_request") && e.message && e.message !== e.code ? e.message : errText(e)),
+      // "busy" and "bad_request" carry the gateway's own reason (scan not possible, password rules); the user
+      // management words its own errors
+      errText: (e) =>
+        e instanceof UmError ? umText(e) : e && (e.code === "busy" || e.code === "bad_request") && e.message && e.message !== e.code ? e.message : errText(e),
       onForget: () => forgetGatewayHere(gw),
     });
   } catch (e) {
@@ -597,7 +1205,7 @@ async function addLight() {
     pairRun = new PairingRun(c, hello.dev.id);
     const sas = await pairRun.start();
     if (flow !== flowId) return;
-    showPairing(hello, sas, device, c);
+    showPairing(hello, sas, device.id, c);
   } catch (e) {
     if (flow === flowId) goHome(errText(e), true);
   }
@@ -615,7 +1223,9 @@ function drawPicture(a, b) {
   }
 }
 
-function showPairing(hello, sas, device, c) {
+// bleId: the light's Bluetooth id ("" through a gateway's relay); after(light): what follows the stored pairing
+// (default: the light screen on the same connection).
+function showPairing(hello, sas, bleId, c, after) {
   const flow = flowId;
   const run = pairRun;
   $("pair_name").textContent = hello.dev.name || "light";
@@ -627,7 +1237,7 @@ function showPairing(hello, sas, device, c) {
     const s = Math.max(0, Math.round((end - Date.now()) / 1000));
     $("pair_timer").textContent = "Time left: " + s + " s";
     if (s === 0 || run.state === "aborted") {
-      goHome(run.reason === "timeout" || s === 0 ? "Time is up. Pairing cancelled. Please try again." : errText({ code: run.reason }), true);
+      goHome(run.reason === "timeout" || s === 0 ? "Time is up. Pairing cancelled. Please try again." : relayText({ code: run.reason }, c.overGateway) || errText({ code: run.reason }), true);
     }
   };
   clearInterval(pairTick);
@@ -647,12 +1257,14 @@ function showPairing(hello, sas, device, c) {
       const r = await run.confirm();
       if (flow !== flowId) return;
       pairRun = null;
-      const light = { dev_id: hello.dev.id, name: hello.dev.name || hello.dev.id, ble_id: device.id, phone_id: r.phoneId, key: r.key, role: r.role };
+      const light = { dev_id: hello.dev.id, name: hello.dev.name || hello.dev.id, ble_id: bleId || "", phone_id: r.phoneId, key: r.key, role: r.role };
       await putLight(light);
       toast("Paired with " + light.name);
-      await openSession(c, light);
+      if (after) await after(light);
+      else await openSession(c, light);
     } catch (e) {
-      if (flow === flowId) goHome(errText(e), true);
+      // through a gateway its own words (too_far: the gateway is too far from the light, not the phone)
+      if (flow === flowId) goHome(c.overGateway ? relayText(e, true) || umText(e) : errText(e), true);
     }
   };
   showView("pair");
@@ -670,7 +1282,8 @@ function stopPairing() {
 
 /* ---------------------------------------------------------------- one light */
 
-async function openLight(light) {
+// opts.renewed: the sign-in was just renewed for this light (a second refusal then says "sign in again").
+async function openLight(light, opts = {}) {
   const flow = ++flowId;
   busy("Connecting to " + light.name + "…");
   hangUp();
@@ -696,7 +1309,7 @@ async function openLight(light) {
     return;
   }
   adopt(r.client);
-  await openSession(r.client, light, undefined, r.via);
+  await openSession(r.client, light, undefined, r.via, { relay: !!r.relay, gatewayHello: r.gatewayHello || null, renewed: !!opts.renewed });
 }
 
 async function chooseAndOpen(light, withGateways) {
@@ -727,8 +1340,9 @@ async function chooseAndOpen(light, withGateways) {
       return;
     }
     let hello;
+    let route;
     try {
-      ({ hello } = await routeThrough(c, light.dev_id, () => flow === flowId));
+      ({ hello, route } = await routeThrough(c, light.dev_id, () => flow === flowId));
     } catch (e) {
       c.disconnect();
       throw e;
@@ -746,15 +1360,18 @@ async function chooseAndOpen(light, withGateways) {
     }
     router.remember(light.dev_id, gateway.id);
     adopt(c);
-    await openSession(c, light, undefined, gateway);
+    await openSession(c, light, undefined, gateway, { relay: routeVia(route) === "ble", gatewayHello: hello });
   } catch (e) {
     if (flow === flowId) goHome(errText(e), true);
   }
 }
 
 // bleId: the device id picked in the chooser; stored for the light only once hello shows it is this light.
-// via: the gateway the client runs through, or undefined/null for a direct connection.
-async function openSession(c, light, bleId, via) {
+// via: the gateway the client runs through, or undefined/null for a direct connection; link: {relay (through the
+// gateway's Bluetooth relay), gatewayHello (its gateway.hello on this connection), renewed (see openLight)}.
+// A trusted light of this phone's user management (hello.um.kid, in the device list) is opened with the account's
+// token (session.token), after handing it a newer directory (um.directory); else a paired phone uses session.start.
+async function openSession(c, light, bleId, via, link = {}) {
   const flow = flowId;
   try {
     busy("Connecting to " + light.name + "…");
@@ -762,7 +1379,7 @@ async function openSession(c, light, bleId, via) {
     if (hello.dev.id !== light.dev_id) throw new Error("This is a different light (" + (hello.dev.name || hello.dev.id) + "). Pick the right one from the list.");
     let changed = false;
     if (bleId && bleId !== light.ble_id) {
-      forgetLight(light.ble_id);
+      if (light.ble_id) forgetLight(light.ble_id);
       light.ble_id = bleId;
       changed = true;
     }
@@ -773,59 +1390,178 @@ async function openSession(c, light, bleId, via) {
     }
     // for the home tile hint: the version and whether it can be updated from the app
     const fw = typeof hello.dev.fw === "string" ? hello.dev.fw : undefined;
-    const fwApp = Array.isArray(hello.ops) && hello.ops.includes("fw.status");
+    const fwApp = hasOp(hello, "fw.status");
     if (light.fw !== fw || light.fw_app !== fwApp) {
       light.fw = fw;
       light.fw_app = fwApp;
       changed = true;
     }
-    if (changed) await putLight(light);
+    const trusted = !!(hello.um && Number.isInteger(hello.um.seq) && hello.um.seq > 0);
+    if (!light.um && !!light.trusted !== trusted) {
+      light.trusted = trusted; // sign-out drops the admin role only of lights that are not trusted
+      changed = true;
+    }
+    if (changed) await saveLight(light);
     let updated = "";
     if (fwPending && fwPending.dev_id === light.dev_id) {
       updated = fw === fwPending.version ? "Updated to " + fw + "." : "The update was not installed. The light runs " + (fw || "its old version") + ". Please try again.";
       fwPending = null;
     }
-    await c.startSession(light.phone_id, light.key);
-    const sd = await c.request("schema.get");
-    const schema = sd && sd.controls ? sd : sd && sd.schema;
-    const st = await c.request("state.get");
-    let settings = null;
-    if (Array.isArray(hello.ops) && hello.ops.includes("settings.schema")) {
+    const sess = { role: null, token: false, relay: !!link.relay, gatewayHello: link.gatewayHello || null, renewed: !!link.renewed };
+    const ours = !!account && !!hello.um && hello.um.kid === account.kid;
+    const dev = account ? account.devices.find((d) => d.dev === light.dev_id) : null;
+    if (ours && trusted && account.dir && hello.um.seq < account.seq && hasOp(hello, "um.directory")) {
       try {
-        settings = await c.request("settings.schema");
+        await c.request("um.directory", { dir: account.dir }); // the newer directory first: the light checks against it
       } catch (e) {
+        // the light keeps its own directory; the token check decides
+      }
+    }
+    if (ours && trusted && dev && hasOp(hello, "session.token")) {
+      await tokenSession(c, light, dev, via, sess);
+      sess.token = true;
+      sess.role = tokenRole(account);
+    } else if (light.um || !light.key) {
+      throw new Error(light.name + " no longer knows your users (it may have been reset). Add it again through a gateway.");
+    } else {
+      await c.startSession(light.phone_id, light.key);
+      await dropIfPending(c, light);
+    }
+    const request = guarded(c, light, via, sess);
+    const sd = await request("schema.get");
+    const schema = sd && sd.controls ? sd : sd && sd.schema;
+    const st = await request("state.get");
+    let settings = null;
+    if (hasOp(hello, "settings.schema")) {
+      try {
+        settings = await request("settings.schema");
+      } catch (e) {
+        if (e && e.recovering) throw e;
         if (flow === flowId && client === c) toast("Settings could not be loaded: " + errText(e), true);
       }
     }
     if (flow !== flowId || client !== c) return;
-    showLight(c, light, hello, schema, valuesOf(st), settings, via);
+    showLight(c, light, hello, schema, valuesOf(st), settings, via, sess);
     if (renamed) toast("The light is now called " + light.name);
     if (updated) toast(updated, updated.startsWith("The update was not"));
   } catch (e) {
-    if (flow === flowId) goHome(errText(e), true);
+    if (e && e.recovering) return; // recoverToken renews and opens the light again, or goes home
+    if (flow === flowId) goHome(umText(e), true);
   }
+}
+
+// A light row back to where it is kept: a paired light in the lights store, a light of the device list in the
+// account row (its Bluetooth id, version and name as learnt).
+async function saveLight(light) {
+  if (!light.um) {
+    await putLight(light);
+    return;
+  }
+  if (!account) return;
+  const devices = account.devices.map((d) =>
+    d.dev === light.dev_id ? { ...d, name: light.name, ble_id: light.ble_id || undefined, fw: light.fw, fw_app: light.fw_app } : d);
+  await saveAccount({ ...account, devices });
+}
+
+// session.token with the account's token; a refusal (password changed elsewhere, role changed, token old) renews
+// once through a gateway (this connection's, else the nearest) and tries again (lib/um.js tokenSessionOnce); a
+// refused renewal signs out. sess.renewed: renewed for this light already (then the refusal stands).
+async function tokenSession(c, light, dev, via, sess) {
+  const pkD = fromB64url(dev.pk_d);
+  const r = await tokenSessionOnce({
+    start: () => c.startTokenSession(account.token, account.key, pkD),
+    renew: () => renewNow(via && sess.gatewayHello ? { c, hello: sess.gatewayHello } : null),
+    renewed: !!sess.renewed,
+  }).catch((e) => {
+    // a token refusal is never "pair again": the account signs in again
+    throw e && SIGNED_OUT_CODES.has(e.code) && !(e instanceof UmError) ? new UmError(e.code, "Please sign in again.") : e;
+  });
+  sess.renewed = r.renewed;
+}
+
+// After a sign-out: auth.drop on a light where this phone was a paired admin phone (pending_drop; lib/um.js
+// dropPending): last_admin is reported once and not tried again.
+async function dropIfPending(c, light) {
+  let pending = [];
+  try {
+    pending = (await listPendingDrops()).map((p) => p.dev_id);
+  } catch (e) {
+    return;
+  }
+  const r = await dropPending({ light, pending, request: (op, args) => c.request(op, args) });
+  if (r.role) {
+    light.role = r.role;
+    await putLight(light).catch(() => {});
+  }
+  if (r.clear) await deletePendingDrop(light.dev_id).catch(() => {});
+  if (r.message) toast(r.message, true);
+}
+
+// A token session's requests: a refusal of the sign-in renews once and opens the light again; a second refusal (or
+// a refused renewal) says "Please sign in again" (lib/um.js tokenRefusal), never "pair again".
+function guarded(c, light, via, sess) {
+  return async (op, args) => {
+    try {
+      const r = await c.request(op, args);
+      tokenPassed(sess); // the light took the (renewed) token: a later refusal renews again
+      return r;
+    } catch (e) {
+      const act = tokenRefusal(sess, e);
+      if (!act) throw e;
+      recoverToken(light, via, sess, act);
+      throw Object.assign(new UmError(e.code, act === "renew" ? "Renewing your sign-in…" : "Please sign in again."), { recovering: true });
+    }
+  };
+}
+
+// The light screen after a token refusal (act of tokenRefusal): renew (on this gateway connection, else the nearest)
+// and open the light again, once; a refused renewal, or a second refusal, goes home with "Please sign in again."
+async function recoverToken(light, via, sess, act) {
+  if (sess.recovering) return;
+  sess.recovering = true;
+  if (act === "sign_in") {
+    // refused again right after a renewal: the account stays (other lights take it), this light wants a new sign-in
+    goHome("The light still refuses your sign-in. Please sign in again.", true);
+    return;
+  }
+  const flow = ++flowId; // the light screen's steps stop here
+  if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
+  destroyFirmware();
+  busy("Renewing your sign-in…");
+  const on = via && sess.gatewayHello && client ? { c: client, hello: sess.gatewayHello } : null;
+  try {
+    await renewNow(on);
+  } catch (e) {
+    if (flow === flowId) goHome(account ? umText(e) : "Please sign in again.", true);
+    return;
+  }
+  if (flow !== flowId) return;
+  hangUp();
+  openLight(light, { renewed: true });
 }
 
 // state.get / state.set answer with the values, or with {values}.
 const valuesOf = (d) => (d && d.values && typeof d.values === "object" ? d.values : d);
 
-function showLight(c, light, hello, schema, values, settings, via) {
+function showLight(c, light, hello, schema, values, settings, via, sess = {}) {
   current = light;
   $("light_title").textContent = light.name;
-  $("light_sub").textContent = subText(light, via);
+  $("light_sub").textContent = subText(light, via, sess);
+  $("light_forget").hidden = !!light.um; // a light of the device list is not this phone's to forget
   showView("light");
+  const request = guarded(c, light, via, sess);
   sender = OLUI.sender(async (part) => {
     try {
-      const d = await c.request("state.set", { values: part });
+      const d = await request("state.set", { values: part });
       if (ui) ui.update(valuesOf(d), { response: true });
     } catch (e) {
-      toast(errText(e), true);
+      if (!e.recovering) toast(errText(e), true);
     }
   }, 150);
   ui = OLUI.render($("light_card"), schema, { onChange: sender.change, busy: sender.busy, switchHost: $("light_header") });
   ui.update(values);
   ui.redraw();
-  showSettings(c, light, settings, via, hello);
+  showSettings(c, light, settings, via, hello, sess);
   c.onEvent = (ev) => {
     if (ev.ev === "state" && ev.values && ui) ui.update(ev.values);
     if (ev.ev === "settings" && Array.isArray(ev.ids) && settingsUi) settingsUi.refresh(ev.ids);
@@ -833,28 +1569,34 @@ function showLight(c, light, hello, schema, values, settings, via) {
   };
 }
 
-// Settings from the light (settings_schema.json); only the groups of this phone's role. Over a gateway
-// wifi.set and wifi.forget work as well: the reply comes first, then the light leaves the Wi-Fi and the link drops.
-// Admin phones also get the app's own Firmware card (between Diagnostics and Reset).
-function showSettings(c, light, settings, via, hello) {
+// Settings from the light (settings_schema.json); only the groups of this phone's role (a token session: the
+// token's, raised by Become admin for this session only). Over a gateway wifi.set and wifi.forget work as well: the
+// reply comes first, then the light leaves the Wi-Fi and the link drops. Admin phones also get the app's own
+// Firmware card (between Diagnostics and Reset) and, on a light not trusted yet, Trust this light.
+function showSettings(c, light, settings, via, hello, sess = {}) {
   if (settingsUi) { settingsUi.destroy(); settingsUi = null; }
   destroyFirmware();
   $("settings_box").hidden = !settings;
   if (!settings) return;
   try {
     settingsUi = OLUI.renderSettings($("settings_box"), settings, {
-      role: light.role === "admin" ? "admin" : "user",
-      request: (op, args) => c.request(op, args),
+      role: roleOf(light, sess) === "admin" ? "admin" : "user",
+      request: guarded(c, light, via, sess),
       // "busy" and "bad_request" of a setting carry the light's own reason (update not confirmed yet, name or
       // password rules)
-      errText: (e) => (e && (e.code === "busy" || e.code === "bad_request") && e.message && e.message !== e.code ? e.message : errText(e)),
+      // a token refusal under recovery says nothing here: recoverToken shows its own screen
+      errText: (e) => (e && e.recovering ? "" : e && (e.code === "busy" || e.code === "bad_request") && e.message && e.message !== e.code ? e.message : errText(e)),
       onRole: (role) => {
-        if (role === light.role || current !== light) return;
-        light.role = role;
-        putLight(light).catch((e) => toast("The new role could not be saved on this phone: " + errText(e), true));
-        $("light_sub").textContent = subText(light, via);
-        toast(role === "admin" ? "This phone is an admin phone now." : "This phone is a user phone now.");
-        showSettings(c, light, settings, via, hello);
+        if (role === roleOf(light, sess) || current !== light) return;
+        if (sess.token) {
+          sess.role = role; // a token session's admin by password lasts for this session only
+        } else {
+          light.role = role;
+          putLight(light).catch((e) => toast("The new role could not be saved on this phone: " + errText(e), true));
+        }
+        $("light_sub").textContent = subText(light, via, sess);
+        toast(role === "admin" ? (sess.token ? "Admin for this connection." : "This phone is an admin phone now.") : sess.token ? "No longer admin on this connection." : "This phone is a user phone now.");
+        showSettings(c, light, settings, via, hello, sess);
       },
       onRestart: (data) => waitForRestart(light, data),
       onForget: (data) => forgetHere(light, data && typeof data.message === "string" ? data.message : "This light forgot this phone."),
@@ -864,7 +1606,8 @@ function showSettings(c, light, settings, via, hello) {
     toast("Settings could not be shown. The app may need an update.", true);
     return;
   }
-  showFirmware(c, light, hello, via);
+  showFirmware(c, light, hello, via, sess);
+  showTrust(c, light, hello, via, sess);
 }
 
 /* ---------------------------------------------------------------- firmware (lib/update.js) */
@@ -874,9 +1617,9 @@ function destroyFirmware() {
 }
 
 // The Firmware card: admin phones, lights that list fw.status. Drawn from the Updater's view; all texts as text.
-function showFirmware(c, light, hello, via) {
+function showFirmware(c, light, hello, via, sess = {}) {
   destroyFirmware();
-  if (light.role !== "admin" || !hello || !Array.isArray(hello.ops) || !hello.ops.includes("fw.status")) return;
+  if (roleOf(light, sess) !== "admin" || !hasOp(hello, "fw.status")) return;
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -916,10 +1659,14 @@ function showFirmware(c, light, hello, via) {
     msg.textContent = [p, v.message].filter(Boolean).join(" · ");
     msg.className = "msg" + (v.phase === "failed" ? " err" : "");
   };
+  // the Updater only sends requests: a token refusal of fw.status, fw.fetch or the Bluetooth update recovers
+  // (guarded), also on the client of a reconnect
+  const guard = (cc) => ({ request: guarded(cc, light, via, sess), raw: cc });
   const updater = new Updater({
-    client: c,
+    client: guard(c),
     via: via || null,
-    reconnect: () => reconnectDirect(light),
+    relay: !!sess.relay,
+    reconnect: async () => guard(await (via && sess.relay ? reconnectRelay(light, via, sess) : reconnectDirect(light, sess))),
     onChange: draw,
     onRestart: (data) => {
       if (updater.view.manifest) fwPending = { dev_id: light.dev_id, version: updater.view.manifest.version };
@@ -932,15 +1679,16 @@ function showFirmware(c, light, hello, via) {
     if (updater.view.phase === "fetching") fwRun = { kind: "wifi" };
   };
   askNo.onclick = () => updater.dismiss();
-  askGo.onclick = () => updateOverBluetooth(light, updater);
+  askGo.onclick = () => updateOverBluetooth(light, updater, via, sess);
   stop.onclick = () => updater.cancel();
   fwUi = { updater, destroy: () => card.remove() };
   draw(updater.view);
   updater.load().then((v) => { if (v.manifest) manifests.set(v.manifest); });
 }
 
-// Over direct Bluetooth: a progress screen with Cancel instead of the light screen; a drop connects again once.
-async function updateOverBluetooth(light, updater) {
+// Over Bluetooth (directly or through a gateway's relay): a progress screen with Cancel instead of the light screen;
+// a drop connects again once (through the relay: one new route).
+async function updateOverBluetooth(light, updater, via, sess = {}) {
   const flow = ++flowId;
   fwRun = { kind: "bluetooth" };
   if (ui) { ui.destroy(); ui = null; }
@@ -954,7 +1702,10 @@ async function updateOverBluetooth(light, updater) {
   try {
     await updater.sendBluetooth({
       onProgress: (p) => {
-        if (flow === flowId) $("busy_text").textContent = "Updating over Bluetooth: " + p + " %. Keep the phone next to the light and the light plugged in.";
+        if (flow === flowId) {
+          $("busy_text").textContent = "Updating over Bluetooth: " + p + " %. " +
+            (sess.relay ? "Keep the phone near the gateway and the light plugged in." : "Keep the phone next to the light and the light plugged in.");
+        }
       },
     });
     restoreCancel(); // onRestart has taken over (waitForRestart)
@@ -964,7 +1715,7 @@ async function updateOverBluetooth(light, updater) {
     if (keep) keep.destroy();
     fwRun = null;
     if (flow !== flowId) return;
-    const c = updater.client;
+    const c = updater.client && updater.client.raw;
     // an update error carries the light's or the updater's own reason (still checking, wrong device, out of reach);
     // the client's own transport errors keep the wording of MESSAGES (no raw Web Bluetooth text)
     const text =
@@ -974,7 +1725,7 @@ async function updateOverBluetooth(light, updater) {
           ? e.message
           : errText(e);
     if (c && !c.closed && client === c) {
-      await openSession(c, light, undefined, null); // back to the light screen on the same connection
+      await openSession(c, light, undefined, via || null, sess); // back to the light screen on the same connection
       toast(text, e && e.code !== "cancelled");
     } else {
       goHome(text, e && e.code !== "cancelled");
@@ -983,15 +1734,43 @@ async function updateOverBluetooth(light, updater) {
 }
 
 // A new direct connection with a session (the Bluetooth update's one resume after a drop).
-async function reconnectDirect(light) {
-  const found = await findLight(light.ble_id);
+async function reconnectDirect(light, sess = {}) {
+  const found = light.ble_id ? await findLight(light.ble_id) : null;
   if (!found) throw Object.assign(new Error("The light is out of reach. Bring the phone next to it and try again."), { code: "disconnected" });
   const c = await connect(found.device);
   adopt(c);
   const hello = await c.hello();
   if (!hello.dev || hello.dev.id !== light.dev_id) throw new Error("This is a different light.");
-  await c.startSession(light.phone_id, light.key);
+  await resumeSession(c, light, sess);
   return c;
+}
+
+// The same through the gateway's relay: one new route with via "ble".
+async function reconnectRelay(light, gw, sess) {
+  const found = await findLight(gw.ble_id);
+  if (!found) throw Object.assign(new Error("The gateway is out of reach. Please try again near it."), { code: "disconnected" });
+  const c = await connect(found.device, { profile: "gateway", connectTimeoutMs: SHORT_CONNECT_MS });
+  adopt(c);
+  const { hello: gh } = await routeThrough(c, light.dev_id, () => true, { via: "ble" });
+  sess.gatewayHello = gh;
+  const hello = await c.hello();
+  if (!hello.dev || hello.dev.id !== light.dev_id) throw new Error("This is a different light.");
+  await resumeSession(c, light, sess);
+  return c;
+}
+
+// The session of the light screen again: the token, or the paired key.
+async function resumeSession(c, light, sess) {
+  const dev = sess.token && account ? account.devices.find((d) => d.dev === light.dev_id) : null;
+  if (!dev) {
+    await c.startSession(light.phone_id, light.key);
+    return;
+  }
+  try {
+    await c.startTokenSession(account.token, account.key, fromB64url(dev.pk_d));
+  } catch (e) {
+    throw e && SIGNED_OUT_CODES.has(e.code) ? new UmError(e.code, "Please sign in again.") : e;
+  }
 }
 
 // The light restarts: hang up, wait, then connect again (openSession takes the name from hello).
@@ -1020,6 +1799,7 @@ async function forgetHere(light, message) {
 
 $("light_back").onclick = () => goHome();
 $("gateway_back").onclick = () => goHome();
+$("users_back").onclick = () => goHome();
 $("light_forget").onclick = async () => {
   const l = current;
   if (!l || !confirm("Forget " + l.name + " on this phone? To control it again you pair once more.")) return;

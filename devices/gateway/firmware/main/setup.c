@@ -22,6 +22,7 @@
 #define SCAN_MAX 20
 #define SCAN_JSON_BUDGET 3500   /* the reply stays well below the 4096-byte message limit */
 #define INFO "athena-gw-wifi-v1"
+#define LOCKED_WIFI "Unplug the gateway, plug it in again, then change Wi-Fi within 10 minutes."
 
 static const char *TAG = "setup";
 
@@ -181,7 +182,7 @@ cJSON *gw_setup_scan(gw_setup_err_t *err)
 
 /* ---------------------------------------------------------------- set and forget */
 
-static bool gate_ok(int slot, uint32_t gen, gw_setup_err_t *err)
+bool gw_setup_gate(int slot, uint32_t gen, const char *locked_message, gw_setup_err_t *err)
 {
     int8_t rssi = 0;
     const bool have = gw_gatt_rssi(slot, gen, &rssi);
@@ -192,8 +193,7 @@ static bool gate_ok(int slot, uint32_t gen, gw_setup_err_t *err)
         ESP_LOGI(TAG, "slot %d: RSSI unknown", slot);
     }
     if (g == GW_GATE_LOCKED) {
-        *err = (gw_setup_err_t){ "locked",
-                                 "Unplug the gateway, plug it in again, then change Wi-Fi within 10 minutes." };
+        *err = (gw_setup_err_t){ "locked", locked_message };
         return false;
     }
     if (g == GW_GATE_TOO_FAR) {
@@ -287,7 +287,7 @@ static bool box_open(const slot_key_t *k, const cJSON *box, const char *ssid, ui
 cJSON *gw_setup_set(int slot, uint32_t gen, const cJSON *args, gw_setup_apply_t *apply, gw_setup_err_t *err)
 {
     memset(apply, 0, sizeof(*apply));
-    if (!gate_ok(slot, gen, err)) {
+    if (!gw_setup_gate(slot, gen, LOCKED_WIFI, err)) {
         return NULL;
     }
     const cJSON *jssid = cJSON_IsObject(args) ? cJSON_GetObjectItemCaseSensitive(args, "ssid") : NULL;
@@ -342,7 +342,7 @@ cJSON *gw_setup_set(int slot, uint32_t gen, const cJSON *args, gw_setup_apply_t 
 cJSON *gw_setup_forget(int slot, uint32_t gen, gw_setup_apply_t *apply, gw_setup_err_t *err)
 {
     memset(apply, 0, sizeof(*apply));
-    if (!gate_ok(slot, gen, err)) {
+    if (!gw_setup_gate(slot, gen, LOCKED_WIFI, err)) {
         return NULL;
     }
     cJSON *d = cJSON_CreateObject();

@@ -2,8 +2,8 @@
 //
 // The published manifest fw/outdoor-light.json names the newest signed image; the light checks the signature itself
 // (the app does not, it only compares versions). With Wi-Fi the light downloads the image (fw.fetch) and reports its
-// progress as the settings event "fw"; without Wi-Fi, and only on a direct connection, the app sends the image
-// (fw.begin, fw.chunk, fw.end) one piece at a time. No DOM here: app.js draws the card from Updater's view, so this
+// progress as the settings event "fw"; without Wi-Fi, and only on a Bluetooth connection to the light (directly or
+// through a gateway's relay), the app sends the image (fw.begin, fw.chunk, fw.end) one piece at a time. No DOM here: app.js draws the card from Updater's view, so this
 // file runs in Node (test/update.test.mjs).
 
 import { b64url } from "./bytes.js";
@@ -88,18 +88,18 @@ export function versionText(version, unconfirmed) {
 export const bluetoothMinutes = (size) => Math.max(1, Math.ceil(size / BLE_BYTES_PER_S / 60));
 
 // why: the sentence that says why Bluetooth is offered (default: the light has no Wi-Fi). Names the power cable
-// because unplugging aborts the update.
-export function bluetoothWarning(size, why) {
+// because unplugging aborts the update. relay: through a gateway's Bluetooth (the phone stays near the gateway).
+export function bluetoothWarning(size, why, relay = false) {
   const n = bluetoothMinutes(size);
   return (why || "The light has no Wi-Fi.") + " Updating over Bluetooth takes about " + n + (n === 1 ? " minute" : " minutes") +
-    "; keep the phone next to the light and the light plugged in.";
+    (relay ? " through the gateway; keep the phone near the gateway and the light plugged in." : "; keep the phone next to the light and the light plugged in.");
 }
 
-// Install: "wifi" (the light downloads it), "bluetooth" (ask first, direct only) or "none" (through a gateway
-// without Wi-Fi: nothing to offer).
-export function choosePath(wifi, via) {
+// Install: "wifi" (the light downloads it, always preferred), "bluetooth" (ask first: directly, or through a
+// gateway's relay) or "none" (through a gateway's Wi-Fi without Wi-Fi on the light: nothing to offer).
+export function choosePath(wifi, via, relay = false) {
   if (wifi && wifi.state === "connected") return "wifi";
-  return via ? "none" : "bluetooth";
+  return !via || relay ? "bluetooth" : "none";
 }
 
 // The home tile hint: an admin phone, a light with the update ops, and a manifest newer than its last known version
@@ -201,11 +201,13 @@ export async function sendImage({ client, manifest, image, reconnect, onProgress
  *                                 (over Bluetooth), "running" (another update runs), "done" or "failed"
  *   progress, message, ask        0..100, a status or error text, the warning text
  * Callbacks: onChange(view) after every change; onRestart(data) once the light installed the update (it restarts).
- * client: the connected Client; via: the gateway or null (direct); reconnect(): a new client, directly (Bluetooth). */
+ * client: the connected Client; via: the gateway or null (direct); relay: via runs over the gateway's Bluetooth relay;
+ * reconnect(): a new client the same way (directly, or one new route through the relay). */
 export class Updater {
-  constructor({ client, via = null, getManifest = () => fetchManifest(), getImage = (m) => fetchImage(m), reconnect = null, onChange = null, onRestart = null }) {
+  constructor({ client, via = null, relay = false, getManifest = () => fetchManifest(), getImage = (m) => fetchImage(m), reconnect = null, onChange = null, onRestart = null }) {
     this.client = client;
     this.via = via;
+    this.relay = !!via && !!relay;
     this.getManifest = getManifest;
     this.getImage = getImage;
     this.reconnect = reconnect;
@@ -222,6 +224,11 @@ export class Updater {
 
   available() {
     return this.view.check === "newer" && !!this.view.manifest;
+  }
+
+  // Bluetooth to the light: directly or through a gateway's relay.
+  bluetoothOk() {
+    return !this.via || this.relay;
   }
 
   // The light downloads our update over its own Wi-Fi: a dropped connection then means it restarts (lost()).
@@ -256,9 +263,9 @@ export class Updater {
     } else if (mine && st.state === "failed") {
       const e = st.error || {};
       const text = typeof e.message === "string" && e.message ? e.message : "The update failed. Please try again.";
-      if (!this.via && e.code === "download_failed" && this.view.manifest) {
-        // the light could not download it: on a direct connection offer Bluetooth
-        this.set({ phase: "ask", ask: bluetoothWarning(this.view.manifest.size, text + "."), message: "" });
+      if (this.bluetoothOk() && e.code === "download_failed" && this.view.manifest) {
+        // the light could not download it: on a Bluetooth connection offer Bluetooth
+        this.set({ phase: "ask", ask: bluetoothWarning(this.view.manifest.size, text + ".", this.relay), message: "" });
       } else {
         this.set({ phase: "failed", message: text });
       }
@@ -298,29 +305,29 @@ export class Updater {
     try {
       wifi = await this.client.request("wifi.get", {});
     } catch (e) {
-      // unknown, not "no Wi-Fi": through a gateway there is nothing to offer, directly Bluetooth still works
-      if (this.via) {
+      // unknown, not "no Wi-Fi": through a gateway's Wi-Fi there is nothing to offer, over Bluetooth it still works
+      if (!this.bluetoothOk()) {
         this.set({ phase: "failed", message: "Could not read the light's Wi-Fi status. Please try again." });
         return;
       }
-      this.set({ phase: "ask", ask: bluetoothWarning(m.size, "The light's Wi-Fi status could not be read."), message: "" });
+      this.set({ phase: "ask", ask: bluetoothWarning(m.size, "The light's Wi-Fi status could not be read.", this.relay), message: "" });
       return;
     }
-    const path = choosePath(wifi, this.via);
+    const path = choosePath(wifi, this.via, this.relay);
     if (path === "none") {
-      this.set({ phase: "failed", message: "The light has no Wi-Fi. Connect next to the light to update over Bluetooth." });
+      this.set({ phase: "failed", message: "The light has no Wi-Fi. Open it again (the gateway then uses its Bluetooth) or connect next to the light to update over Bluetooth." });
       return;
     }
     if (path === "bluetooth") {
-      this.set({ phase: "ask", ask: bluetoothWarning(m.size), message: "" });
+      this.set({ phase: "ask", ask: bluetoothWarning(m.size, undefined, this.relay), message: "" });
       return;
     }
     try {
       await this.client.request("fw.fetch", { seq: m.seq });
       this.set({ phase: "fetching", progress: 0, message: "" });
     } catch (e) {
-      if (!this.via && (e.code === "no_wifi" || e.code === "download_failed")) {
-        this.set({ phase: "ask", ask: bluetoothWarning(m.size, e.code === "no_wifi" ? "The light has no Wi-Fi." : undefined), message: "" });
+      if (this.bluetoothOk() && (e.code === "no_wifi" || e.code === "download_failed")) {
+        this.set({ phase: "ask", ask: bluetoothWarning(m.size, e.code === "no_wifi" ? "The light has no Wi-Fi." : undefined, this.relay), message: "" });
       } else {
         this.set({ phase: "failed", message: e.message || String(e) });
       }
@@ -336,7 +343,9 @@ export class Updater {
   // fw.end, after the whole transfer). Resolves with the fw.end reply (onRestart was called) or throws (also
   // "cancelled"); this.client is the client in use afterwards (a new one after a reconnect).
   async sendBluetooth({ onProgress } = {}) {
-    if (this.view.phase !== "ask" || this.via) throw new LightError("ble_only", "Updating over Bluetooth works only next to the light.");
+    if (this.view.phase !== "ask" || !this.bluetoothOk()) {
+      throw new LightError("ble_only", "Updating over Bluetooth works only next to the light or through a gateway's Bluetooth relay.");
+    }
     this.ctrl = new AbortController();
     const signal = this.ctrl.signal;
     this.set({ phase: "sending", progress: 0, ask: "", message: "Downloading the update…" });

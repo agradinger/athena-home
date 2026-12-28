@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DROP_WAIT_MS, GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RELINK_WAIT_MS, RX, SERVICE, TX, bleReason, cachedLight, chooseGateway, chooseLight, chooseGatewayNamed, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, noteRssi, rememberLight, rssiOf, RSSI_FRESH_MS, waitForAdvertisement, watchAll, watchingWorks } from "../lib/ble.js";
+import { DROP_WAIT_MS, GATEWAY_RX, GATEWAY_SERVICE, GATEWAY_TX, RELINK_WAIT_MS, RX, SERVICE, TX, bleReason, cachedLight, chooseGateway, chooseLight, chooseGatewayNamed, chooseLightOrGateway, connect, findLight, forgetLight, knownLight, noteRssi, rememberLight, rssiOf, rssiSince, RSSI_FRESH_MS, waitForAdvertisement, watchAll, watchingWorks } from "../lib/ble.js";
 
 // Counts its registered listeners per event type, to see whether reconnects pile them up.
 class Target extends EventTarget {
@@ -535,4 +535,13 @@ test("ble: after ending its old link a gateway connect waits for the disconnect 
   const t1 = Date.now();
   await connect(idle, { profile: "gateway" });
   assert.ok(Date.now() - t1 < 100);
+});
+
+test("ble: rssiSince only takes an advertisement noted at or after the wait began", () => {
+  noteRssi("since-1", -60, 1000);
+  assert.equal(rssiSince("since-1", 1000), -60);
+  assert.equal(rssiSince("since-1", 999), -60);
+  assert.equal(rssiSince("since-1", 1001), null, "older than the wait: no proof");
+  assert.equal(rssiSince("since-none", 0), null);
+  assert.equal(rssiSince(null, 0), null);
 });

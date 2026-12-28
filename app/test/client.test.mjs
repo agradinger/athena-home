@@ -380,3 +380,91 @@ test("gateway: errors of the gateway carry source \"gateway\", the light's do no
   const f = new Client({ write: async () => { throw new Error("gone"); } }, { timeoutMs: 1000 });
   await assert.rejects(f.gatewayRequest("gateway.hello"), { code: "send_failed", source: "gateway" });
 });
+
+test("over a relay the light's hello.mtu is ignored once routeThrough set overGateway", async () => {
+  const { Client: C } = await import("../lib/client.js");
+  const sent = [];
+  const c = new C({ write: async (p) => { sent.push(p); } }, { timeoutMs: 500 });
+  c.packetSize = 244;
+  c.overGateway = true;
+  const reply = (o) => { for (const p of fragment(new Uint8Array(Buffer.concat([Buffer.of(1), A(JSON.stringify(o))])))) c.receivePacket(p); };
+  const h = c.hello();
+  await new Promise((r) => setTimeout(r, 0));
+  reply({ id: 1, ok: true, data: { proto: 1, mtu: 23 } });
+  assert.equal((await h).mtu, 23);
+  assert.equal(c.packetSize, 244, "the gateway's packet size stays");
+});
+
+test("startTokenSession: session.token {token, pk_e, n_p}, keys of the vector, sealed frames as the light's", async () => {
+  const V = JSON.parse((await import("node:fs")).readFileSync(new URL("./vectors/um-v1.json", import.meta.url), "utf8"));
+  const v = V.session_token;
+  const H = (s) => new Uint8Array(Buffer.from(s, "hex"));
+  const ecdhKey = async (k) => {
+    const pk = H(k.pk);
+    const jwk = { kty: "EC", crv: "P-256", d: b(H(k.d)), x: b(pk.subarray(1, 33)), y: b(pk.subarray(33)) };
+    return { privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]), pk };
+  };
+  const phone = await ecdhKey(V.keys.phone);
+  const e = await ecdhKey(v.e);
+  let seenArgs = null;
+  const reasm = new Reassembler();
+  let c;
+  const transport = {
+    write: async (p) => {
+      const msg = reasm.push(p);
+      if (!msg) return;
+      const req = JSON.parse(Buffer.from(msg.subarray(1)).toString());
+      seenArgs = req.args;
+      const out = Buffer.concat([Buffer.of(1), A(JSON.stringify({ id: req.id, ok: true, data: v.reply }))]);
+      queueMicrotask(() => { for (const q of fragment(new Uint8Array(out))) c.receivePacket(q); });
+    },
+  };
+  c = new Client(transport, { timeoutMs: 500 });
+  await c.startTokenSession(v.token, phone.privateKey, H(v.pk_d), { keyPair: e, nonce: H(v.n_p) });
+  assert.deepEqual(seenArgs, v.args);
+  const frame = await c.channel.seal(JSON.parse(v.request.plaintext));
+  assert.equal(Buffer.from(frame).toString("hex"), v.request.frame_hex);
+  assert.deepEqual(await c.channel.open(H(v.response.frame_hex)), JSON.parse(v.response.plaintext));
+});
+
+test("relay: the gateway's own refusal of a pairing step (kind 0x10, the light request's id) fails that request", async () => {
+  const c = new Client({ write: async () => {} }, { timeoutMs: 500 });
+  const gw = (o) => { for (const p of fragment(new Uint8Array(Buffer.concat([Buffer.of(0x10), A(JSON.stringify(o))])))) c.receivePacket(p); };
+  const r = c.request("pair.start", { n_p: "x" });
+  await new Promise((x) => setTimeout(x, 0));
+  gw({ id: 1, ok: false, error: { code: "pair_forbidden", message: "Sign in as admin to add a light through the gateway." } });
+  await assert.rejects(r, (e) => e.code === "pair_forbidden" && e.source === "gateway" && /Sign in as admin/.test(e.message));
+  // a success reply of the gateway with a light request's id is not taken
+  const warnings = [];
+  c.onWarning = (w) => warnings.push(w);
+  const r2 = c.request("hello");
+  await new Promise((x) => setTimeout(x, 0));
+  gw({ id: 2, ok: true, data: { proto: 1 } });
+  await new Promise((x) => setTimeout(x, 10));
+  assert.equal(warnings.length, 1);
+  assert.equal(c.pending.size, 1);
+  c.close("done");
+  await assert.rejects(r2, (e) => e.code === "disconnected");
+});
+
+test("locked: retry_s of an error reply stays on the error (gateway, relay refusal and light)", async () => {
+  const c = new Client({ write: async () => {} }, { timeoutMs: 500 });
+  const send = (kind, o) => { for (const p of fragment(new Uint8Array(Buffer.concat([Buffer.of(kind), A(JSON.stringify(o))])))) c.receivePacket(p); };
+  const g = c.gatewayRequest("um.login", { box: "x" }); // id 1
+  await new Promise((x) => setTimeout(x, 0));
+  send(0x10, { id: 1, ok: false, error: { code: "locked", message: "Too many wrong passwords.", retry_s: 125 } });
+  await assert.rejects(g, (e) => e.code === "locked" && e.source === "gateway" && e.retry_s === 125);
+  const r = c.request("pair.start", { n_p: "x" }); // id 2: refused by the gateway on a relay
+  await new Promise((x) => setTimeout(x, 0));
+  send(0x10, { id: 2, ok: false, error: { code: "locked", message: "m", retry_s: 30 } });
+  await assert.rejects(r, (e) => e.retry_s === 30);
+  const l = c.request("hello"); // id 3: the light's own reply
+  await new Promise((x) => setTimeout(x, 0));
+  send(0x01, { id: 3, ok: false, error: { code: "locked", message: "m", retry_s: 7 } });
+  await assert.rejects(l, (e) => e.retry_s === 7 && e.source === undefined);
+  const n = c.gatewayRequest("um.login", { box: "x" }); // id 4: no or a broken retry_s is not kept
+  await new Promise((x) => setTimeout(x, 0));
+  send(0x10, { id: 4, ok: false, error: { code: "locked", message: "m", retry_s: "soon" } });
+  await assert.rejects(n, (e) => e.code === "locked" && !("retry_s" in e));
+  c.close("done");
+});

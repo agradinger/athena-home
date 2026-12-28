@@ -6,6 +6,12 @@
  * synchronised after a boot stored sessions are accepted; the expiry is checked once the time is known.
  *
  * Tokens are passed as base64url strings (cookie value). Nothing here logs passwords, tokens or hashes.
+ *
+ * A trusted light (trust.h) has no passwords of its own: the web login and the app's password check (auth.elevate)
+ * look the password up in the user directory (one PBKDF2 with the directory's salt and iterations, then every user
+ * in constant time, the same global failure lock); a web login remembers the user's id and gen (session blob
+ * version 2), so a newer directory that changes or removes the user ends it. Setting or removing passwords answers
+ * AUTH_ERR_UM_MANAGED.
  */
 #pragma once
 
@@ -39,7 +45,15 @@ typedef enum {
     AUTH_ERR_SAME,     /**< user password equals the admin password */
     AUTH_ERR_INTERNAL, /**< crypto or storage failed */
     AUTH_ERR_DAMAGED,  /**< stored data unreadable: factory reset needed */
+    AUTH_ERR_UM_MANAGED, /**< a trusted light: users are managed by the user management */
 } auth_result_t;
+
+/** The user of a password of the user directory (trusted light). */
+typedef struct {
+    uint8_t id[8];
+    uint32_t gen;
+    uint8_t role; /**< the user management's role byte (UM_ROLE_USER or UM_ROLE_ADMIN) */
+} auth_um_user_t;
 
 /** Load password hashes and sessions from NVS. Call after settings_init(). */
 esp_err_t auth_init(void);
@@ -71,6 +85,19 @@ auth_result_t auth_login(const char *password, auth_role_t *role, char token[AUT
  * @return AUTH_OK, AUTH_ERR_WRONG, AUTH_ERR_LOCKED, AUTH_ERR_NO_ADMIN, AUTH_ERR_INVALID or AUTH_ERR_INTERNAL
  */
 auth_result_t auth_verify_admin_password(const char *password, uint32_t *retry_s);
+
+/**
+ * Trusted light: look a password up in the user directory (app: auth.elevate). Shares the global, persisted lockout
+ * with auth_login(). @return AUTH_OK (user filled), AUTH_ERR_WRONG, AUTH_ERR_LOCKED, AUTH_ERR_INVALID,
+ * AUTH_ERR_NO_ADMIN (not trusted) or AUTH_ERR_INTERNAL
+ */
+auth_result_t auth_um_check(const char *password, auth_um_user_t *user, uint32_t *retry_s);
+
+/** The light joined the user management: erase its own admin and user passwords and end every web login. */
+void auth_um_joined(void);
+
+/** A new user directory arrived: end the web logins of users it changed or removed. */
+void auth_um_directory_changed(void);
 
 /** Role of a valid session token. */
 bool auth_check(const char *token, auth_role_t *role);

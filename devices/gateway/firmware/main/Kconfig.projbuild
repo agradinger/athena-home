@@ -1,0 +1,24 @@
+menu "Athena Gateway"
+
+    config ATHENA_GW_RELAY_PAIR_RSSI
+        int "Minimum RSSI of a light for pairing over the relay (dBm)"
+        range -100 -30
+        default -75
+        help
+            A pairing step passes the Bluetooth relay only while the gateway hears the light at this RSSI or
+            better (its own connection to the light, read for each step; unknown counts as too far). See
+            README "Bluetooth relay".
+
+    config ATHENA_GW_UM_ITER
+        int "PBKDF2 iterations of new password verifiers"
+        range 1000 1000000
+        default 12000
+        help
+            The user management's iteration count, fixed when it is set up (um.setup); the directory carries it,
+            so the light checks a directory password with the same count. Measured with um_bench on the gateway
+            (ESP32-S3 at 160 MHz): 16000 iterations take 1339 ms, so 12000 take about 1.0 s. On the light
+            (ESP32-S3 at 240 MHz) one check of 12000 takes about 0.7 s in the bare test app and about 0.9 s in the
+            running firmware (scaled from the light's own measurements, see OUTDOOR_LIGHT_PBKDF2_ITERATIONS).
+            See README "User management".
+
+endmenu

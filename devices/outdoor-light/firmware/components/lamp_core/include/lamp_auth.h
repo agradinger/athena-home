@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pw_lock.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,9 +27,10 @@ extern "C" {
 #define AUTH_SESS_TTL_S (30LL * 24 * 3600) /**< absolute session lifetime from login */
 #define AUTH_TIME_VALID_MIN 1735689600LL   /**< 2025-01-01: an earlier clock is not synchronised */
 
-#define AUTH_LOCK_FREE_FAILS 4    /**< failed logins without a lock */
-#define AUTH_LOCK_BASE_S 60       /**< lock after the 5th failure, doubled for every further one */
-#define AUTH_LOCK_MAX_S 900
+#define AUTH_LOCK_FREE_FAILS PW_LOCK_FREE_FAILS /**< failed logins without a lock */
+#define AUTH_LOCK_BASE_S PW_LOCK_BASE_S         /**< lock after the 5th failure, doubled for every further one */
+#define AUTH_LOCK_MAX_S PW_LOCK_MAX_S
+#define AUTH_USER_ID_LEN 8 /**< a user of the user management (UM_ID_LEN), remembered by a web session */
 
 typedef enum {
     AUTH_ROLE_ADMIN = 0,
@@ -68,29 +71,43 @@ bool auth_cookie_get(const char *header, const char *name, char *out, size_t out
 
 /* ---------------------------------------------------------------- lock after failed logins */
 
-typedef struct {
-    uint16_t fails;   /**< failed logins since the last success */
-    int64_t until_ms; /**< locked until this monotonic time */
-} auth_lock_t;
+/* The lock is shared/components/pw_lock (also used by the gateway); these names stay for the light's callers. */
+
+typedef pw_lock_t auth_lock_t;
 
 /** Seconds until the lock ends (rounded up), 0 if not locked. */
-uint32_t auth_lock_remaining_s(const auth_lock_t *lock, int64_t now_ms);
+static inline uint32_t auth_lock_remaining_s(const auth_lock_t *lock, int64_t now_ms)
+{
+    return pw_lock_remaining_s(lock, now_ms);
+}
 
 /** Lock duration in seconds after the given number of failures in a row, 0 = no lock. */
-uint32_t auth_lock_duration_s(uint16_t fails);
+static inline uint32_t auth_lock_duration_s(uint16_t fails)
+{
+    return pw_lock_duration_s(fails);
+}
 
 /** Count a failed login. @return lock duration in seconds that starts now, 0 = no lock */
-uint32_t auth_lock_fail(auth_lock_t *lock, int64_t now_ms);
+static inline uint32_t auth_lock_fail(auth_lock_t *lock, int64_t now_ms)
+{
+    return pw_lock_fail(lock, now_ms);
+}
 
 /**
  * After a restart: restore the failure count saved when the last lock began. The lock of that level
  * starts again at now_ms (the monotonic clock restarted). A count without a lock resets everything.
  * @return lock duration in seconds that starts now, 0 = no lock
  */
-uint32_t auth_lock_restore(auth_lock_t *lock, uint16_t fails, int64_t now_ms);
+static inline uint32_t auth_lock_restore(auth_lock_t *lock, uint16_t fails, int64_t now_ms)
+{
+    return pw_lock_restore(lock, fails, now_ms);
+}
 
 /** Successful login: everything forgotten. */
-void auth_lock_reset(auth_lock_t *lock);
+static inline void auth_lock_reset(auth_lock_t *lock)
+{
+    pw_lock_reset(lock);
+}
 
 /* ---------------------------------------------------------------- sessions */
 
@@ -98,6 +115,9 @@ typedef struct {
     uint8_t token_hash[AUTH_HASH_LEN]; /**< SHA-256 of the token, the token itself is never stored */
     uint8_t role;                      /**< auth_role_t */
     int64_t expires;                   /**< Unix time; 0 = login without valid clock, set on sync */
+    bool um;                           /**< a login of a user of the user management (trusted light) */
+    uint8_t user[AUTH_USER_ID_LEN];    /**< that user's id (all zero without um) */
+    uint32_t user_gen;                 /**< that user's gen at login (0 without um) */
 } auth_sess_t;
 
 /** Sessions, oldest first. */
@@ -116,6 +136,13 @@ void auth_sess_init(auth_sess_table_t *t);
  */
 bool auth_sess_add(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
                    bool time_valid);
+
+/**
+ * As auth_sess_add() for a login of a user of the user management: the session remembers the user's id and gen, so
+ * a newer directory that changes or removes the user ends it (um_web_prune() in lamp_um.h).
+ */
+bool auth_sess_add_user(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
+                        bool time_valid, const uint8_t user[AUTH_USER_ID_LEN], uint32_t user_gen);
 
 /**
  * Find a session by token hash. Without valid time every stored session counts (the expiry is checked after
@@ -137,13 +164,21 @@ size_t auth_sess_remove_role(auth_sess_table_t *t, uint8_t role);
  */
 bool auth_sess_fix_time(auth_sess_table_t *t, int64_t now);
 
-/** Size of the largest encoded session table. */
-#define AUTH_SESS_BLOB_MAX (2 + AUTH_SESS_MAX * (AUTH_HASH_LEN + 1 + 8))
+/*
+ * Blob: version 1 (records token hash 32, role, expires 8 bytes LE) while no session has a user of the user
+ * management, so an older firmware after a rollback still reads it; else version 2 (each record also: um flag,
+ * user 8, user_gen u32 LE).
+ */
+#define AUTH_SESS_REC_V1_LEN (AUTH_HASH_LEN + 1 + 8)
+#define AUTH_SESS_REC_V2_LEN (AUTH_SESS_REC_V1_LEN + 1 + AUTH_USER_ID_LEN + 4)
+
+/** Size of the largest encoded session table (version 2). */
+#define AUTH_SESS_BLOB_MAX (2 + AUTH_SESS_MAX * AUTH_SESS_REC_V2_LEN)
 
 /** Encode for NVS. @return length, 0 if buf is too small */
 size_t auth_sess_encode(const auth_sess_table_t *t, uint8_t *buf, size_t size);
 
-/** Decode from NVS; rejects unknown versions, bad lengths and unknown roles. */
+/** Decode from NVS (version 1 or 2); rejects unknown versions, bad lengths, unknown roles and a bad um flag. */
 bool auth_sess_decode(const uint8_t *buf, size_t len, auth_sess_table_t *t);
 
 #ifdef __cplusplus

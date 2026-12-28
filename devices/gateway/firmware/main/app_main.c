@@ -1,7 +1,8 @@
 /*
- * Athena Gateway: lets the app reach a paired light over the home Wi-Fi where Bluetooth does not reach it
- * (see ../../README.md). Phone --BLE-- gateway --TCP (the light's LAN link)-- light. The gateway holds no keys of the
- * light and forwards the light's messages byte for byte.
+ * Athena Gateway: lets the app reach a light over the home Wi-Fi or the gateway's own Bluetooth where the phone's
+ * Bluetooth does not reach it (see ../../README.md). Phone --BLE-- gateway --TCP (the light's LAN link) or BLE (the
+ * relay)-- light. The gateway holds no keys of the light and forwards the light's messages byte for byte; it has its
+ * own identity key and, on the authority, the user management (um.c).
  */
 #include <stdio.h>
 
@@ -17,6 +18,7 @@
 #include "gatt.h"
 #include "route.h"
 #include "setup.h"
+#include "um.h"
 #include "wifi.h"
 
 static const char *TAG = "gateway";
@@ -52,6 +54,10 @@ void app_main(void)
     ESP_LOGI(TAG, "%s (%s), firmware %s", s_name, s_id, esp_app_get_description()->version);
 
     gw_setup_start();
+    err = gw_um_start(mac); /* the Bluetooth address is the gateway's id in its certificate */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "user management did not start: %s", esp_err_to_name(err));
+    }
     err = gw_wifi_start(s_hostname);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi did not start: %s", esp_err_to_name(err));

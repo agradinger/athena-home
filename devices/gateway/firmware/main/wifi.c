@@ -11,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs.h"
@@ -24,6 +25,7 @@
 #define SCAN_RECORDS 32u    /* strongest first (the driver sorts); the rest is dropped */
 #define SCAN_TRIES 4        /* the scan fails while a connect attempt runs: try again */
 #define SCAN_RETRY_MS 700u
+#define SNTP_SERVER "pool.ntp.org"
 
 static const char *TAG = "gw_wifi"; /* not "wifi": that tag belongs to the driver, which is held at WARN */
 
@@ -112,6 +114,12 @@ static const char *failure(uint8_t reason)
     default:
         return "failed";
     }
+}
+
+static void sntp_synced(struct timeval *tv)
+{
+    (void)tv;
+    ESP_LOGI(TAG, "time synchronised");
 }
 
 /* ---------------------------------------------------------------- events (default event loop task) */
@@ -418,6 +426,20 @@ esp_err_t gw_wifi_start(const char *hostname)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL), TAG, "events");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_event, NULL), TAG, "events");
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "mode");
+
+    /* the clock of the user management: the router's NTP server from DHCP first, then pool.ntp.org; set up before
+     * the first DHCP request so the option is asked for. Not fatal: without a clock um.* answers no_time. */
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG(SNTP_SERVER);
+    sntp.server_from_dhcp = true;
+    sntp.renew_servers_after_new_IP = true;
+    sntp.index_of_first_server = 1;
+    sntp.ip_event_to_renew = IP_EVENT_STA_GOT_IP;
+    sntp.wait_for_sync = false;
+    sntp.sync_cb = sntp_synced;
+    const esp_err_t serr = esp_netif_sntp_init(&sntp);
+    if (serr != ESP_OK) {
+        ESP_LOGW(TAG, "SNTP: %s (no clock for the user management)", esp_err_to_name(serr));
+    }
 
     char ssid[GW_WIFI_SSID_MAX + 1] = { 0 };
     char pass[GW_WIFI_PASS_MAX + 1] = { 0 };

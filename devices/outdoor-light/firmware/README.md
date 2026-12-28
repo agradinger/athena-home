@@ -45,7 +45,11 @@ Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `s
   pictures (`test_pair_matrix.c`), the light modes and their frame current (`test_light_fx.c`) and the OLP1 byte layouts against the app's vectors `app/test/vectors/pair-v1.json`
   (`test_olp1.c`: commitment, SAS, transcript, keys, MACs, session keys, both sealed frames, b64url), and the
   firmware update core (`test_fw.c`: version format, signed message against `app/test/vectors/fw-sign-v1.json`,
-  manifest fields, piece offsets, the idle limit).
+  manifest fields, piece offsets, the idle limit), and the user management (`test_um.c`, against
+  `app/test/vectors/um-v1.json`: token, directory, certificate and box layouts, the signed inputs, tampered,
+  wrong-kid and lower-seq cases, the `session.token` key inputs, the time floor and estimate, roles, the password
+  lookup with the failure lock (`shared/components/pw_lock`), web sessions with user id and gen). The host build
+  also compiles `shared/components/um_format` and `shared/components/pw_lock`.
 - `test_apps/lamp_core`: the same tests on a device (build, flash, result on the console).
 - `test_apps/lamp_crypto`: PBKDF2 (RFC 7914 vectors, timing), SHA-256 (one-shot and streaming), certificate, ECDH
   (NIST vectors and the app's keys), HKDF, HMAC, AES-GCM, the full OLP1 chain and tampered frames, ECDSA P-256 verify
@@ -59,8 +63,10 @@ Generated, do not edit by hand: `build/`, `managed_components/`, `sdkconfig`, `s
   against the public key compiled into the firmware.
 - **LAN link on the running light** (standard library only): `python tools/lan_probe.py <host>` checks that `hello`
   has `proto` 1 and no `mtu`, that `pair.start` answers `ble_only`, that a length of 0 closes the connection, that a
-  third connection is not served while 2 are open, and that a link without an authenticated session closes after
-  about 10 s. Exit code 0 = all passed.
+  third connection is not served while 2 are open, that a link without an authenticated session closes after
+  about 10 s, that a garbage `session.token` and a garbage `um.directory` answer an error and change nothing (`hello`
+  shows the same `um` afterwards), and that a link holding only a `session.token` attempt closes after about 10 s.
+  Exit code 0 = all passed.
 
 ## Flashing (first time only, afterwards by update)
 
@@ -74,7 +80,12 @@ Once the light is built into its housing there is no USB and no serial console a
 
 ## First setup
 
-The light is set up with the app over Bluetooth (Chrome on Android, see [`app/`](../../../app/README.md)).
+The light is set up with the app over Bluetooth (Chrome on Android, see [`app/`](../../../app/README.md)). **With a
+user management** (see "User management") the app does all of it through a gateway, without standing at the light:
+home → **Add a light through a gateway** (signed in as admin, a gateway that hears the light, the light within its
+pairing window): pair over the relay after comparing the pattern with the light's matrix, trust and join it, then
+optionally its Wi-Fi; steps 4 and 5 below are then not needed (the users of the user management log in on its web
+page). Without one:
 
 1. Plug the light in. Without a saved Wi-Fi it runs on **Bluetooth only**: no hotspot, the status LED is on with a
    short dark gap every 3 s.
@@ -109,6 +120,10 @@ the light and plug it in again.
 
 ## Use, name and roles
 
+- **A trusted light** (one that belongs to the user management, see "User management") has no passwords of its own:
+  the users of the user management sign in on its web page with their own password (an admin as admin, a user as
+  user). The two passwords below exist only on a light that is not trusted; the other rules here apply to both (a
+  trusted light's web login also ends when a newer directory changes or removes its user).
 - There are no user names, only two passwords (any length from 1 to 128 characters, no further rules):
   - **Admin password**: everything (name, passwords, update, Wi-Fi, reset, matrix test).
   - **User password** (optional, set by the admin): light only. Must differ from the admin password.
@@ -133,10 +148,11 @@ the light and plug it in again.
 The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light over Bluetooth LE, also without Wi-Fi.
 
 - **Pairing**: the light accepts new phones only for **5 minutes after plugging it in** (a restart or crash does not
-  count) or after an admin pressed **Open pairing** (app on an admin phone: Settings → "Phones"; web page: Admin area →
-  "Phones").
+  count), after an admin pressed **Open pairing** (app on an admin phone: Settings → "Phones"; web page: Admin area →
+  "Phones") or **Forget all phones**, and after the restart of a **Reset accounts & settings**.
   Within such a window there are **3 tries**. Hold the phone **close to the light** (signal at least -75 dBm,
-  otherwise "too far").
+  otherwise "too far"), or, through a gateway's Bluetooth relay (signed-in admin), have the gateway close to the
+  light: the light measures whoever is connected to it.
   Light and phone show a picture of red, green, blue and white stripes: compare them and tap **Matches** if they
   look the same, otherwise **Does not match**. Each try ends after 2 minutes at the latest.
   If pairing is closed: unplug the light and plug it back in once (not several times quickly: 5 quick power
@@ -144,22 +160,25 @@ The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light
 - **Phones and roles**: at most 8 phones. The first phone becomes an **admin phone** if the light has neither an
   admin password nor an admin phone yet; every other phone is a **user phone** (light only). A user phone becomes an
   admin phone with the admin password (app: Settings → "Become admin"; a wrong one counts toward the login block like
-  a wrong login). An admin phone can give up its admin role (app: Settings → Phones → **Sign out as admin**): it is
-  saved as a user phone and its very next request is a user request. Refused ("Set an admin password first, so you
-  can become admin again.") while no admin password is set and this is the only admin phone.
+  a wrong login). An admin phone gives up its admin role when the app signs out of its account (`auth.drop`, at once
+  or at the next connection; the settings no longer have a **Sign out as admin** button): it is saved as a user phone
+  and its very next request is a user request. Refused (`last_admin`, "Set an admin password first, so you can become
+  admin again.") while no admin password is set and this is the only admin phone; the app reports that once.
+  On a trusted light every paired phone is a user phone (see "User management").
 - **Settings in the app**: everything works in the app, the firmware update too (the web page keeps its own upload,
   see "Update (OTA)"). An admin phone sees **Wi-Fi**
   (status, Search, Connect, Forget Wi-Fi), **Name** (name, host names and addresses; Rename), **Phones** (number of
-  phones and admin phones, pairing state, Open pairing, Forget all phones, Sign out as admin), **Admin password** (set or change it,
-  without the 30-minute window; web logins as admin end), **User password** (whether one is set; set, change or
-  remove it), **Matrix test**, **Diagnostics** (Show diagnostics, Show log), **Firmware** (version, whether an update
+  phones and admin phones, pairing state, Open pairing, Forget all phones), **Admin password** (set or change it,
+  without the 30-minute window; web logins as admin end; not on a trusted light), **User password** (whether one is
+  set; set, change or remove it; not on a trusted light), **Matrix test**, **Diagnostics** (Show diagnostics, Show log), **Firmware** (version, whether an update
   is available, Install; see "Update (OTA)") and **Reset** (Reset accounts & settings). A user phone sees only
   **Become admin**.
   Wi-Fi changes take effect without a restart. Rename and Reset restart the light after the answer. After a rename
-  the app waits, connects again and shows the new name. After Reset the app forgets the light: unplug it, plug it in
-  again and pair again (see "Reset"). While a new firmware is not yet confirmed (see Rollback), and while an update
-  runs (from the app or the web page), the light refuses Wi-Fi changes, Rename and Reset ("busy"), so nothing
-  restarts an unconfirmed image or cuts an update short. The user
+  the app waits, connects again and shows the new name. After Reset the app forgets the light; it restarts with the
+  pairing window open: pair again, next to it or through a gateway (see "Reset"). While a new firmware is not yet confirmed (see Rollback), and while an update
+  runs (from the app or the web page), the light refuses Wi-Fi changes, Rename, Reset, **Trust this light**
+  (`um.trust`) and joining the user management (`um.join`) ("busy"), so nothing restarts an unconfirmed image, cuts
+  an update short or makes an image that may still roll back the first to hold the user management. The user
   password needs an admin password first ("Set the admin password first").
   **Forget all phones** forgets this phone too: the app removes the light from its list. Without an admin password
   there is then no admin until the next pairing (the first phone paired again becomes the admin phone).
@@ -173,13 +192,20 @@ The app in [`app/`](../../../app/README.md) (on GitHub Pages) controls the light
 
 ## Gateway link (LAN)
 
-Where Bluetooth does not reach the light, the app can use it through a [BLE gateway](../../gateway/README.md): the
-gateway forwards the app's messages over the home Wi-Fi to the light's LAN link. The gateway holds no keys; the light
-treats a gateway link like a Bluetooth connection, with the rules below.
+**At home every routine task works through a gateway; direct Bluetooth is only needed away from home and for the
+factory reset.**
 
-To use it, the light needs nothing but the **same Wi-Fi as the gateway** (Settings → Wi-Fi in the app) and a phone
-paired with it next to the light. Setting up the gateway itself: see its README. A light without Wi-Fi (Bluetooth only
-or in the setup hotspot) cannot be reached through a gateway, and a new phone cannot be paired through one.
+Where Bluetooth does not reach the light, the app can use it through a [BLE gateway](../../gateway/README.md): the
+gateway forwards the app's messages over the home Wi-Fi to the light's LAN link, or, for a light without Wi-Fi, over
+its own Bluetooth connection to the light (the relay). The gateway holds no key of the light (no phone key, no session
+key) and cannot read a sealed message; the light treats a gateway link like a Bluetooth connection, with the rules
+below. **The relay is an ordinary Bluetooth connection** for the light: everything under "Bluetooth app and phones"
+applies to it as to a phone next to the light (pairing with the RSSI check, measured on the gateway's connection; the
+firmware update over Bluetooth; the confirmation of a new firmware).
+
+To use the LAN link, the light needs the **same Wi-Fi as the gateway** (Settings → Wi-Fi in the app) and a paired
+phone or a signed-in user. Setting up the gateway itself: see its README. A light in the setup hotspot cannot be
+reached through a gateway.
 
 - **Port and framing:** TCP port **4280**. Each message is `[len u16 big-endian][message]` with len 1–4096; the
   message is exactly an OLP1 message as over Bluetooth (`0x01` plain or `0x02` sealed), with no extra header. A length
@@ -189,7 +215,8 @@ or in the setup hotspot) cannot be reached through a gateway, and a new phone ca
   Bluetooth-only mode) the LAN link takes no memory.
 - **Links:** at most 2 at a time; while 2 are open the light accepts no further connection (it waits unanswered).
 - **Authenticated:** a link is authenticated while it has a session whose phone sent a sealed request that passed
-  the tag, counter and phone checks (`session.start` alone does not count: a phone id is no secret). A link that is
+  the tag, counter and phone checks (`session.start` alone does not count: a phone id is no secret), or, for a token
+  session, the tag, counter and token checks (`session.token` alone does not count either). A link that is
   not authenticated for 10 s is closed: 10 s after it was accepted, or 10 s after its session ended (e.g. the phone
   was forgotten).
 - **Connection:** TCP_NODELAY, keepalive after 30 s idle (every 10 s, 3 probes). A link that is not authenticated
@@ -203,22 +230,106 @@ or in the setup hotspot) cannot be reached through a gateway, and a new phone ca
   sessions (2 Bluetooth, 2 gateway links).
 - **hello** over a gateway link has no `mtu` (the gateway has its own packet size).
 - **Pairing only over Bluetooth:** `pair.start`, `pair.nonce`, `pair.confirm` and `pair.cancel` over a gateway link
-  answer `ble_only` ("Pairing works only over Bluetooth, next to the light"); the RSSI check needs the phone at the
-  light. `pair.open` (admin), `auth.elevate` and every other sealed op work over a gateway link with the same roles as
-  over Bluetooth.
+  answer `ble_only` ("Pairing works only over Bluetooth, next to the light or through a gateway's Bluetooth relay"); the RSSI is checked on the light's Bluetooth connection,
+  whether from a phone or a gateway relay (the gateway passes pairing steps only on a relay opened by a signed-in
+  admin and only while it hears the light at -75 dBm or better). `pair.open` (admin), `auth.elevate`, `um.trust` and
+  every other sealed op, and the plain `session.token`, `um.join` and `um.directory`, work over a gateway link with
+  the same roles as over Bluetooth.
 - **Update over Bluetooth only:** `fw.begin`, `fw.chunk` and `fw.end` over a gateway link answer `ble_only`
-  ("Updating over Bluetooth works only next to the light"). `fw.status`, `fw.fetch` (the light downloads the update
+  ("Updating over Bluetooth works only next to the light or through a gateway's Bluetooth relay"). `fw.status`, `fw.fetch` (the light downloads the update
   over its own Wi-Fi) and `fw.cancel` work over a gateway link.
 - **Not affected:** boot modes, the hotspot, the 60 s Bluetooth check, the OTA confirmation and the "busy" rules of an
-  unconfirmed update stay as they are; a gateway link does not count as a Bluetooth request, so it never confirms a
-  new firmware.
+  unconfirmed update stay as they are; a gateway link (LAN) does not count as a Bluetooth request, so it never
+  confirms a new firmware (a gateway's Bluetooth relay is Bluetooth and does).
 - **mDNS:** the service `_outdoor-light._tcp` carries TXT `olp=4280`; a light without it has no LAN link. The TXT is
   published as soon as the light has an IP, a few seconds before the port listens: a gateway may get `unreachable`
   for a few seconds after the light starts.
 - **Sockets:** HTTPS 8 (6 connections, listener, control), redirect 5, LAN 3 (listener, 2 links), firmware download
   1 (only while the light downloads an update, see "Update (OTA)") = 17 of 20 (`CONFIG_LWIP_MAX_SOCKETS`); mDNS and
   SNTP use none.
+- **Directory push:** a gateway opens a link of its own for a moment to hand over the newest user directory
+  (`um.directory`, see "User management"); it closes it after the answer.
 - Check from a PC on the same network: `python tools/lan_probe.py <host>` (see Tests).
+
+## User management
+
+A light can belong to the **user management** of the home (it lives on the authority gateway, see the
+[gateway README](../../gateway/README.md#user-management) for the users, tokens, the directory and every byte layout).
+Users have no user name, only a password and a role (user or admin); a signed-in phone opens every trusted light with
+its **token**, directly or through any gateway, without pairing with the light. A light that is not trusted behaves
+exactly as before (its own admin and user passwords, paired phones, the first phone becomes the admin phone).
+
+**States** (NVS namespace `um`): **untrusted** (nothing stored), **pending** (`um.trust` done: `pk_um` and the light's
+identity key `S_d` stored, no directory yet) and **trusted** (`um.join` done: also `K_dir` and a directory). `hello`
+gains `um: {kid, seq}` while pending (seq 0) or trusted; `hello.ops` lists `session.token`, `um.trust`, `um.join`
+and `um.directory` (the app detects the feature by them).
+
+| Op | Role | Args → reply |
+| --- | --- | --- |
+| `um.trust` | admin, a **paired phone's** session (a token session: `forbidden`); over every link | `{pk_um}` → `{pk_d, kid}`: stores `pk_um`, creates the identity key `S_d` (static P-256) and answers its public key; again while pending: a new `S_d` (a different `pk_um` replaces the old one); trusted with the same kid: the same `pk_d`; trusted with another kid: `um_exists` ("This light belongs to another user management. Reset its accounts first."); `busy` while a new firmware is not yet confirmed or an update runs |
+| `um.join` | none (plain) | `{dir, k_dir_box}` → `{seq}`: opens `k_dir_box` with `S_d` (`bad_box`), checks the directory (as `um.directory`) and decrypts it with that `K_dir`; then stores `K_dir` and the directory and the light is **trusted** (see below). Untrusted: `not_trusted`; already trusted with the same kid: as `um.directory` (the box is ignored); `busy` while a new firmware is not yet confirmed or an update runs |
+| `um.directory` | none (plain) | `{dir}` → `{seq}`: kid equal to its own (`wrong_um`); a seq not above the stored one answers `{seq: stored}` and changes nothing; else the signature under `pk_um` (`bad_signature`), decryption with `K_dir` and the plaintext rules (`bad_request`); then stored. Untrusted: `not_trusted`; pending: `not_joined` |
+| `session.token` | none (plain) | `{token, pk_e, n_p}` → `{pk_de, n_d}`: starts a token session (below). `not_trusted`, `not_joined`, `wrong_um`, `bad_token` (format or signature), `expired`, `auth_required` (user missing or gen too old), `bad_request` |
+
+The contents prove themselves, so `um.join`, `um.directory` and `session.token` need no session: a directory counts
+only with the signature of the stored `pk_um`, `K_dir` only if a directory signed by `pk_um` decrypts with it, a token
+only with that signature. Garbage changes nothing. A signature is checked only for a higher seq (a lower or equal one
+costs nothing).
+
+**Token session.** The phone sends its token (bound to the app's static key `pk_phone`), a fresh key `pk_e` and 16
+random bytes `n_p`; the light checks the token (kid, signature, not expired, user present with token.gen ≥ user.gen),
+makes a fresh key `e_d` (`pk_de`) and `n_d`, and both derive
+
+- IKM = ECDH(`e_d`, `pk_phone`) ‖ ECDH(`e_d`, `pk_e`) ‖ ECDH(`S_d`, `pk_e`) (96 bytes; the phone computes the same
+  from its keys, `pk_de` and `pk_d`),
+- salt = `n_p` ‖ `n_d` ‖ SHA-256(token), `k_p2d` / `k_d2p` = HKDF-SHA256(IKM, salt, `OLP1 token p2d` / `OLP1 token d2p`),
+
+then the frames are OLP1's (`[0x02][counter][GCM]`). The first sealed request proves the phone's key; the first
+sealed reply proves the light's key (the phone knows `pk_d` from the user management's device list, never from the
+light). **Every sealed request** of a token session is checked in this order: tag → counter (committed only after the
+tag) → the light still trusts the same kid → not expired → the user is in the current directory with token.gen ≥
+user.gen; the role comes from the directory, re-read on every request. Any failure answers `auth_required` and ends
+the session. A token session never counts as an admin phone (the `last_admin` rule of untrusted lights ignores it), and
+over Bluetooth, directly or through a relay, its sealed request confirms a new firmware like a paired phone's.
+
+**Time.** The light has no clock offline, so it keeps a **time floor** (NVS `um/floor`, u32, Unix time) that only
+rises: from the SNTP time while it is valid, the `iat` of a token whose signature checked, and the `issued` of a
+directory whose signature checked. The estimate is the larger of the SNTP time (while it is valid) and the floor plus the uptime since the
+floor was set (or since the start), so an SNTP time behind the floor never winds it back. A token counts while
+estimate < `exp`. The floor is written when nothing is stored yet or when the estimate is at least 6 h ahead of the
+stored value: while the time runs on by itself that is at most once per 6 h, a jump from a signed time (a token's
+`iat` or a directory's `issued` 6 h or more ahead) is written at once. Offline the estimate may lag (at most 6 h plus
+the time the light was off): an expired token may count that much longer.
+
+**A trusted light has no passwords of its own:**
+
+- At `um.join` the admin and user passwords of the light are erased, its web logins end, and every paired phone is
+  stored as a user phone. Admin comes only from a token of an admin, or from an admin's password of the directory.
+- **`auth.elevate`** on a trusted light checks the password against the directory (one PBKDF2 with the directory's
+  salt and iteration count, then compared with every user in constant time; the light's failure lock counts): an
+  admin's password raises **the running session only** to admin and saves nothing; the session remembers that user's
+  id and gen and drops back to its own role when a newer directory changes or removes that user. Another user's
+  password answers `wrong_password`.
+- **Web login** checks the directory the same way: an admin's password logs in as admin, a user's as user; the login
+  remembers the user's id and gen, so a newer directory that changes or removes the user ends it. The 30-minute
+  admin set-up on the web page is gone.
+- `auth.set_admin`, `auth.set_user` and `auth.clear_user` (and the web page's password forms) answer `um_managed`
+  ("Users are managed in the Athena Home app."); `settings.schema` leaves out the groups Admin password and User
+  password. `auth.drop` on a trusted light ends a password elevation of this session (`{role: "user"}`); for a token
+  session it answers `um_managed`.
+- A phone paired with a trusted light (directly or through a relay) is always a user phone.
+- **Moving to another user management:** `reset.accounts` (it wipes `um`). **When the authority is lost:**
+  `reset.accounts` by an admin whose token is still valid, else the factory reset.
+
+**Directory with verifiers on the light** (decided): the light can check passwords offline (web login, Become admin)
+without a gateway. The price: a stolen light carries `K_dir` and every user's verifier (PBKDF2, one-way; no flash
+encryption), so the passwords can be guessed offline; the iteration count is set as high as the light allows (a login
+about 1 s). **Offline limit:** a light that no gateway reaches learns of a changed or removed password, or a changed
+role, only when a phone with a newer directory connects to it (the app hands over its directory first when
+`hello.um.seq` is lower).
+
+**Stored (NVS namespace `um`):** `pk` (`pk_um`, 65), `sd` (`S_d`, 32), `kdir` (32), `dir` (the directory, at most 605
+bytes) and `floor` (u32). Nothing of it is ever logged.
 
 ## Matrix
 
@@ -263,16 +374,21 @@ again.
 
 ## Reset
 
-- **Accounts & settings** (app on an admin phone: Settings → Reset; or Admin area on the web page): erases passwords,
-  logins, paired phones, name, certificate and the saved light. Wi-Fi stays. The light restarts; the app removes it
-  from its list. Afterwards **unplug the light and plug it in again** (that opens the pairing window), then pair a
-  phone (the first one becomes the admin phone), or set an admin password on the web page within the first 30
-  minutes. The app refuses it while a new firmware is not yet confirmed or while an update runs.
+- **Accounts & settings** (app on an admin phone or as a signed-in admin: Settings → Reset; or Admin area on the web
+  page): erases passwords, logins, paired phones, name, certificate, the saved light and the user management (`um`:
+  the light is untrusted afterwards). Wi-Fi stays. The light restarts; the app removes it from its list. The next
+  start **opens the pairing window by itself** (5 minutes, as after plugging it in; a flag in NVS `sys/pair_boot`,
+  cleared at that start), so it can be paired again through a gateway's relay without touching it; then the first
+  phone becomes the admin phone, or set an admin password on the web page within the first 30 minutes. The app
+  refuses it while a new firmware is not yet confirmed or while an update runs.
+- **Forget all phones** (`phones.forget_all`) opens the pairing window at once (as **Open pairing**).
 - **Reset Wi-Fi** (Admin area): erases the Wi-Fi and restarts; the light then runs on Bluetooth only, set a new Wi-Fi
   in the app. An admin phone can do the same without a restart: Settings → Wi-Fi → **Forget Wi-Fi**.
 - **Factory reset without the website**: plug in, unplug again within 5 s – do that four times. Leave it plugged in
-  the fifth time: Wi-Fi, passwords, logins, paired phones, name, certificate and the saved light are erased. The light
-  starts on Bluetooth only with the pairing window open: set it up again as under "First setup".
+  the fifth time: Wi-Fi, passwords, logins, paired phones, name, certificate, the saved light and the user management
+  are erased (the whole NVS). The light starts on Bluetooth only with the pairing window open: set it up again as
+  under "First setup", or through a gateway (Add a light through a gateway). This is the one task that needs the
+  light's power supply.
 
 ## Update (OTA)
 
@@ -305,11 +421,12 @@ If a rejected upload ends with "Connection lost", the file was wrong. A local, u
   HTTPS runs, so it never delays HTTPS. The app shows the progress (settings event `fw`, at most every 10 %); the light
   restarts into the new version about 2 s after the image is checked. `fw.cancel` stops the download after the
   piece in flight: up to 15 s (the HTTP timeout) until the status shows it.
-- **Without Wi-Fi, or if the download fails** (direct Bluetooth only, next to the light): the app warns that it takes a while and offers
+- **Without Wi-Fi, or if the download fails** (Bluetooth only: next to the light, or through a gateway's Bluetooth
+  relay; with Wi-Fi the app always prefers `fw.fetch`): the app warns that it takes a while and offers
   **Cancel**; on **Update over Bluetooth** it reads the manifest again (`no-store`, never a stale one), downloads the
   image itself and sends it in pieces of 2880 bytes, one at
   a time. About 3 to 5 minutes for 1.5 MB (an estimate, to be measured). If the connection drops, the app connects
-  again once and continues where the light stopped (the light keeps the piece offset per phone). Over a gateway link
+  again once and continues where the light stopped (the light keeps the piece offset per phone). Over a gateway's LAN link
   it answers `ble_only`. A transfer without a piece for 2 minutes is aborted. Keep the light plugged in: unplugging it
   aborts the update, and 5 quick power cycles are a factory reset.
 - **One update at a time:** while an app update runs, a second one answers `busy` and the web upload 409; while the
@@ -322,9 +439,10 @@ If a rejected upload ends with "Connection lost", the file was wrong. A local, u
 ## Rollback
 
 A new firmware confirms itself only if the light started **and**, within 5 minutes, either HTTPS runs (IP and
-server; the setup hotspot and Bluetooth-only mode do not count) or a paired phone's sealed request arrives over
-**direct Bluetooth** (tag, counter and phone checked; the app sends one as soon as it connects again after the
-update). A gateway link does not count. Otherwise the old firmware runs again automatically; also after a crash or a
+server; the setup hotspot and Bluetooth-only mode do not count) or a sealed request of a paired phone or of a
+signed-in phone (token session) arrives over the light's **own Bluetooth**, directly or through a gateway's Bluetooth
+relay (tag, counter and phone or token checked; the app sends one as soon as it connects again after the update). A
+gateway's LAN link does not count. Otherwise the old firmware runs again automatically; also after a crash or a
 power cut before the confirmation. The light is built in without USB, so an image must prove that a way to install
 the next fix still works (the web update over HTTPS, or the app over Bluetooth) before it is kept. A failed Bluetooth
 start does not stop Wi-Fi and HTTPS (it is only logged). The light confirms the update as soon as HTTPS runs (usually

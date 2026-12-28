@@ -125,9 +125,21 @@ esp_err_t settings_reset_accounts(void)
     const esp_err_t e2 = erase_namespace(SETTINGS_NS_DEV);
     const esp_err_t e3 = erase_namespace(SETTINGS_NS_LIGHT);
     const esp_err_t e4 = erase_namespace(SETTINGS_NS_PHONES);
-    ESP_LOGW(TAG, "passwords, sessions, name, certificate, saved light and phones erased: %s / %s / %s / %s",
-             esp_err_to_name(e1), esp_err_to_name(e2), esp_err_to_name(e3), esp_err_to_name(e4));
-    return e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : (e3 != ESP_OK ? e3 : e4));
+    const esp_err_t e5 = erase_namespace(SETTINGS_NS_UM);
+    /* the next start opens the pairing window by itself (pair_init()), so the light can be paired again through a
+       gateway's relay without touching it */
+    const esp_err_t e6 = settings_set_u16(SETTINGS_NS_SYS, SETTINGS_KEY_PAIR_BOOT, 1);
+    ESP_LOGW(TAG, "passwords, sessions, name, certificate, saved light, phones and user management erased: %s / %s / "
+                  "%s / %s / %s; pairing at the next start: %s",
+             esp_err_to_name(e1), esp_err_to_name(e2), esp_err_to_name(e3), esp_err_to_name(e4), esp_err_to_name(e5),
+             esp_err_to_name(e6));
+    const esp_err_t first[] = { e1, e2, e3, e4, e5, e6 };
+    for (size_t i = 0; i < sizeof(first) / sizeof(first[0]); i++) {
+        if (first[i] != ESP_OK) {
+            return first[i];
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t settings_wlan_clear(void)
@@ -215,6 +227,53 @@ esp_err_t settings_set_u16(const char *ns, const char *key, uint16_t value)
     }
     err = nvs_set_u16(h, key, value);
     if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t settings_get_u32(const char *ns, const char *key, uint32_t *out)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ns, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return err == ESP_ERR_NVS_NOT_FOUND ? ESP_ERR_NVS_NOT_FOUND : err;
+    }
+    err = nvs_get_u32(h, key, out);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t settings_set_u32(const char *ns, const char *key, uint32_t value)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u32(h, key, value);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t settings_erase_key(const char *ns, const char *key)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_erase_key(h, key);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    } else if (err == ESP_OK) {
         err = nvs_commit(h);
     }
     nvs_close(h);

@@ -1,7 +1,7 @@
-idf_component_register(SRCS "app_main.c" "console.c" "gatt.c" "route.c" "setup.c" "wifi.c"
+idf_component_register(SRCS "app_main.c" "console.c" "gatt.c" "gw_crypto.c" "route.c" "setup.c" "um.c" "wifi.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES olp_frame gw_core mbedtls bt esp_wifi esp_netif esp_event nvs_flash console lwip esp_timer
-                                     esp_app_format log)
+                       PRIV_REQUIRES olp_frame gw_core um_format pw_lock mbedtls bt esp_wifi esp_netif esp_event nvs_flash
+                                     console lwip esp_timer esp_app_format log)
 
 # The console keeps no command history: every line may hold the Wi-Fi password (also a mistyped command). Calls of
 # the console's REPL to these functions go to console.c (__wrap_...): no line is ever added to the history, the

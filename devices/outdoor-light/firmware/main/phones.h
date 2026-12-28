@@ -45,6 +45,9 @@ bool phones_exists(const uint8_t id[PHONE_ID_LEN]);
 /** Remove all phones (RAM and NVS). Their app sessions end at their next request. */
 esp_err_t phones_forget_all(void);
 
+/** Make every paired phone a user phone and save (the light joined the user management). @return the save error */
+esp_err_t phones_demote_all(void);
+
 #ifdef __cplusplus
 }
 #endif

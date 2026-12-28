@@ -1,7 +1,8 @@
 /*
  * Operations of the BLE protocol and who may call them, plus the replay counter check. Pure C.
  *
- * Plain ops work without a session: hello, session.start, pair.start, pair.nonce, pair.confirm, pair.cancel.
+ * Plain ops work without a session: hello, session.start, pair.start, pair.nonce, pair.confirm, pair.cancel, and
+ * the user management's session.token, um.join and um.directory (their contents prove themselves, lamp_um.h).
  * Sealed ops need a session (encrypted message of a paired phone):
  *   schema.get, state.get, state.set   any paired phone (user or admin)
  *   auth.elevate, settings.schema      any paired phone
@@ -15,6 +16,8 @@
  *   reset.accounts,
  *   fw.status, fw.fetch, fw.begin,     admin phones only (firmware update, lamp_fw.h; fw.begin, fw.chunk and
  *   fw.chunk, fw.end, fw.cancel        fw.end only over direct Bluetooth, checked by the handler)
+ *   um.trust                           admin, a paired phone's session only (a token session: forbidden, checked
+ *                                      by the handler)
  * A plain op may also be sent sealed.
  */
 #pragma once
@@ -91,7 +94,8 @@ bool cmd_counter_commit(cmd_counter_t *c, uint64_t rx);
 /**
  * True if the JSON text nests arrays/objects at most max_depth levels deep. Brackets inside strings (with
  * escapes) do not count; the text is not validated otherwise. Checked before cJSON parses a request, because
- * cJSON recurses once per level and the worker stack is small.
+ * cJSON recurses once per level and the worker stack is small. The same check as the gateway's pairing gate
+ * (shared/components/olp_frame, olp_json_depth_ok()).
  */
 bool cmd_json_depth_ok(const char *text, size_t len, int max_depth);
 

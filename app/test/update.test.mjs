@@ -126,7 +126,11 @@ test("fetchImage loads fw/<project>-r<seq>.bin and refuses a wrong size", async 
 
 /* ---- install path */
 
-test("choosePath: Wi-Fi first, Bluetooth only directly, nothing through a gateway without Wi-Fi", () => {
+test("choosePath: Wi-Fi first, Bluetooth directly or over a relay, nothing through a gateway's Wi-Fi without Wi-Fi", () => {
+  assert.equal(choosePath({ state: "connected" }, { id: "gw" }, true), "wifi");
+  assert.equal(choosePath({ state: "setup" }, { id: "gw" }, true), "bluetooth");
+  assert.equal(choosePath(null, { id: "gw" }, true), "bluetooth");
+  assert.equal(choosePath(null, null, true), "bluetooth");
   assert.equal(choosePath({ state: "connected" }, null), "wifi");
   assert.equal(choosePath({ state: "connected" }, { id: "gw" }), "wifi");
   assert.equal(choosePath({ state: "setup" }, null), "bluetooth");
@@ -205,6 +209,37 @@ test("fw.fetch answering no_wifi falls back to the warning directly, not through
   await g.install();
   assert.equal(g.view.phase, "failed");
   assert.equal(g.view.message, "The light is not on the Wi-Fi.");
+});
+
+test("through a gateway's relay: Wi-Fi first, else the Bluetooth warning for the relay, and the transfer runs", async () => {
+  const wifi = fakeLight({ wifi: { state: "connected" } });
+  const w = await loaded(wifi, { via: { id: "gw1" }, relay: true });
+  await w.install();
+  assert.equal(w.view.phase, "fetching", "fw.fetch is preferred over the relay too");
+  assert.ok(ops(wifi).includes("fw.fetch"));
+
+  const light = fakeLight({ wifi: { state: "setup" } });
+  let restarted = null;
+  const u = await loaded(light, { via: { id: "gw1" }, relay: true, getImage: async () => IMAGE, onRestart: (d) => { restarted = d; } });
+  await u.install();
+  assert.equal(u.view.phase, "ask");
+  assert.equal(u.view.ask, bluetoothWarning(SIZE, undefined, true));
+  assert.match(u.view.ask, /near the gateway/);
+  await u.sendBluetooth();
+  assert.ok(ops(light).includes("fw.begin") && ops(light).includes("fw.end"));
+  assert.ok(restarted);
+
+  const nf = fakeLight({ wifi: { state: "connected" } });
+  nf.fetchError = new LightError("no_wifi", "The light is not on the Wi-Fi.");
+  const g = await loaded(nf, { via: { id: "gw1" }, relay: true });
+  await g.install();
+  assert.equal(g.view.phase, "ask", "a failed fetch falls back to the relay");
+
+  const off = fakeLight({ wifi: new LightError("timeout", "x") });
+  const o = await loaded(off, { via: { id: "gw1" }, relay: true });
+  await o.install();
+  assert.equal(o.view.phase, "ask");
+  assert.ok(!new Updater({ client: off.client(), relay: true }).relay, "relay needs a gateway");
 });
 
 /* ---- the chunk loop */

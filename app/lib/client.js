@@ -2,10 +2,11 @@
 // the transport only has to offer write(packet) -> Promise and call client.receivePacket(packet)
 // and client.close(reason) itself (see ble.js).
 
-import { b64url, field, hex, randomBytes } from "./bytes.js";
+import { b64url, field, hex, randomBytes, wipe } from "./bytes.js";
 import { DEFAULT_PACKET, Reassembler, fragment, packetSizeForMtu } from "./frame.js";
-import { KIND_GATEWAY, KIND_PLAIN, KIND_SEALED, ProtoError, SealedChannel, decodeGateway, decodePlain, encodeGateway, encodePlain } from "./proto.js";
-import { NONCE_LEN } from "./pairing.js";
+import { KIND_GATEWAY, KIND_PLAIN, KIND_SEALED, ProtoError, SealedChannel, decodeGateway, decodePlain, encodeGateway, encodePlain, importAesKey } from "./proto.js";
+import { NONCE_LEN, generateKeyPair } from "./pairing.js";
+import { tokenKeys } from "./um.js";
 
 export const REQUEST_TIMEOUT_MS = 15000;
 
@@ -18,6 +19,14 @@ export class LightError extends Error {
   }
 }
 
+// An error reply ({code, message, retry_s?}) as a LightError; retry_s (whole seconds of a "locked" failure lock) is
+// kept on the error.
+function replyError(e, source) {
+  const err = new LightError(String(e.code || "error"), String(e.message || e.code || "error"), source);
+  if (Number.isInteger(e.retry_s) && e.retry_s > 0) err.retry_s = e.retry_s;
+  return err;
+}
+
 export class Client {
   constructor(transport, opts = {}) {
     this.transport = transport;
@@ -27,6 +36,7 @@ export class Client {
     this.pending = new Map(); // id -> {resolve, reject, timer, plain}
     this.gatewayPending = new Map(); // id -> {resolve, reject, timer}: gateway control requests (kind 0x10)
     this.channel = null;
+    this.overGateway = false; // set by routeThrough: the light's hello.mtu is ignored (the gateway's packet size counts)
     this.closed = null;
     this.onEvent = null; // (event object) => void; only sealed events are delivered
     this.onClose = null; // (reason) => void
@@ -92,8 +102,9 @@ export class Client {
   async hello() {
     const h = await this.request("hello", {});
     if (!h || h.proto !== 1) throw new LightError("unsupported", "This light speaks an unsupported protocol version");
-    // over a gateway the light's hello has no mtu: keep the packet size from gateway.hello
-    if (h.mtu !== undefined) this.packetSize = packetSizeForMtu(h.mtu);
+    // over a gateway's Wi-Fi the light's hello has no mtu, over its relay it has the gateway's: keep the packet size
+    // from gateway.hello
+    if (h.mtu !== undefined && !this.overGateway) this.packetSize = packetSizeForMtu(h.mtu);
     return h;
   }
 
@@ -103,6 +114,24 @@ export class Client {
     const r = await this.request("session.start", { phone_id: phoneIdHex, n_p: b64url(nP) });
     const nD = field(r, "n_d", NONCE_LEN);
     this.channel = await SealedChannel.fromSession(kPhone, nP, nD);
+  }
+
+  // session.token on a trusted light (user management): token (base64url), privateKey the account's static ECDH key,
+  // pkD the light's identity key (65 bytes, from the device list). The first sealed reply proves the light's key: a
+  // wrong pk_d fails there (bad_tag). opts.keyPair, opts.nonce: test vectors only.
+  async startTokenSession(token, privateKey, pkD, opts = {}) {
+    const e = opts.keyPair || (await generateKeyPair());
+    const nP = opts.nonce || randomBytes(NONCE_LEN);
+    const r = await this.request("session.token", { token, pk_e: b64url(e.pk), n_p: b64url(nP) });
+    const pkDe = field(r, "pk_de", 65);
+    const nD = field(r, "n_d", NONCE_LEN);
+    const k = await tokenKeys(privateKey, e.privateKey, pkDe, pkD, nP, nD, token);
+    try {
+      this.channel = new SealedChannel(await importAesKey(k.p2d), await importAesKey(k.d2p));
+    } finally {
+      wipe(k.p2d);
+      wipe(k.d2p);
+    }
   }
 
   receivePacket(packet) {
@@ -143,7 +172,7 @@ export class Client {
       this.settle(obj.id, obj.data === undefined ? null : obj.data, null);
     } else {
       const e = obj.error || {};
-      this.settle(obj.id, null, new LightError(String(e.code || "error"), String(e.message || e.code || "error")));
+      this.settle(obj.id, null, replyError(e));
     }
   }
 
@@ -154,12 +183,22 @@ export class Client {
       this.warn("gateway refused a message: " + String(e.code || "error"));
       return;
     }
-    if (!this.gatewayPending.has(obj.id)) throw new ProtoError("bad_message", "gateway response to unknown id " + obj.id);
+    if (!this.gatewayPending.has(obj.id)) {
+      // on a relay the gateway refuses a pairing step itself (pair_forbidden, too_far) with the light request's id:
+      // that request fails with the gateway's error (ids are unique across both maps)
+      const p = this.pending.get(obj.id);
+      if (p && p.plain && obj.ok === false) {
+        const e = obj.error || {};
+        this.settle(obj.id, null, replyError(e, "gateway"));
+        return;
+      }
+      throw new ProtoError("bad_message", "gateway response to unknown id " + obj.id);
+    }
     if (obj.ok === true) {
       this.settle(obj.id, obj.data === undefined ? null : obj.data, null, this.gatewayPending);
     } else {
       const e = obj.error || {};
-      this.settle(obj.id, null, new LightError(String(e.code || "error"), String(e.message || e.code || "error"), "gateway"), this.gatewayPending);
+      this.settle(obj.id, null, replyError(e, "gateway"), this.gatewayPending);
     }
   }
 

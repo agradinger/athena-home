@@ -1,9 +1,11 @@
 // The gateway card: its Wi-Fi state and the Wi-Fi setting over Bluetooth (devices/gateway/README.md, "Wi-Fi from
 // the app"). The card is drawn by OLUI.renderSettings from GATEWAY_SETTINGS; gatewayRequester() maps its ops to the
-// gateway's control ops and seals the password in the box.
+// gateway's control ops and seals the password in the box. And the user management's side of a gateway: its um in
+// gateway.hello checked against the pinned pk_um (checkGatewayUm), and the "Set up users" group (UM_SETUP_GROUP).
 
-import { b64url, concat, fromB64url, utf8, wipe } from "./bytes.js";
-import { generateKeyPair, hkdf, sharedSecret } from "./pairing.js";
+import { b64url, concat, equal, fromB64url, utf8, wipe } from "./bytes.js";
+import { checkPublicKey, generateKeyPair, hkdf, sharedSecret } from "./pairing.js";
+import { L, UmError, kidOf, parseCert, verifySigned } from "./um.js";
 
 export const BOX_INFO = "athena-gw-wifi-v1";
 export const POLL_MS = 2000; // gateway.hello again after a Wi-Fi change
@@ -171,3 +173,58 @@ export function gatewayRequester(client, opts = {}) {
     throw Object.assign(new Error("Unknown op " + op), { code: "bad_request" });
   };
 }
+
+/* A gateway's um of gateway.hello against the pinned pk_um (base64url): its certificate must verify under pk_um and
+ * name this gateway (gw_id = hello.id, key = hello.idk); boxes go to the key of auth_cert (verified the same way).
+ * Without a pin (first sign-in) pk_um is taken from hello.um.pk. Returns {pk_um, kid, idk (the authority's key),
+ * seq}. Throws UmError "no_um" (no user management) or "um_foreign" (not ours, or not certified). */
+export async function checkGatewayUm(hello, pinnedPk) {
+  const um = hello && hello.um;
+  if (!um || typeof um !== "object") throw new UmError("no_um", "No users are set up on this gateway. Use the gateway where you set them up.");
+  let pk;
+  try {
+    pk = fromB64url(pinnedPk || um.pk);
+    checkPublicKey(pk);
+    const kid = await kidOf(pk);
+    if (um.kid !== kid) throw new TypeError("kid");
+    const cert = parseCert(um.cert);
+    const auth = parseCert(um.auth_cert);
+    const idk = fromB64url(hello.idk);
+    if (cert.kid !== kid || auth.kid !== kid || cert.gw_id !== hello.id || !equal(cert.pk, idk)) throw new TypeError("names");
+    if (!(await verifySigned(pk, L.cert, cert.body, cert.sig)) || !(await verifySigned(pk, L.cert, auth.body, auth.sig))) {
+      throw new TypeError("signature");
+    }
+    return { pk_um: b64url(pk), kid, idk: auth.pk, seq: Number.isInteger(um.seq) ? um.seq : 0 };
+  } catch (e) {
+    throw new UmError("um_foreign", "This gateway does not belong to your users.");
+  }
+}
+
+// "Set up users" on the gateway card (only while the gateway has no user management and this phone no account):
+// answered by app.js (um.setup through lib/um.js setupUsers).
+export const UM_SETUP_GROUP = {
+  id: "gw_um",
+  label: "Users",
+  role: "admin",
+  items: [
+    { type: "info", id: "gw_um_info", op: "gateway.um.info" },
+    {
+      type: "form",
+      id: "gw_um_setup",
+      op: "gateway.um.setup",
+      submit: "Set up users",
+      inputs: [
+        { name: "name", label: "Your name (a label only)", kind: "text" },
+        { name: "password", label: "Your admin password", kind: "password", repeat: true },
+      ],
+    },
+  ],
+};
+
+export const UM_SETUP_TEXT =
+  "No users are set up yet. Set them up here: each user gets a password of their own, no user name. This works " +
+  "within 10 minutes after plugging the gateway in, with the phone near it.";
+
+// The gateway card's settings: with the "Set up users" group when withSetup.
+export const gatewaySettings = (withSetup) =>
+  withSetup ? { ...GATEWAY_SETTINGS, groups: [GATEWAY_SETTINGS.groups[0], UM_SETUP_GROUP, ...GATEWAY_SETTINGS.groups.slice(1)] } : GATEWAY_SETTINGS;

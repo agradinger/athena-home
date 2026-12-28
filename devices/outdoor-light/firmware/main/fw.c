@@ -37,7 +37,7 @@ static const char *TAG = "fw";
 
 #define BUSY_TEXT "Another update is running. Please wait until it is finished"
 #define NO_WIFI_TEXT "The light has no Wi-Fi connection. Update it over Bluetooth, next to the light"
-#define BLE_ONLY_TEXT "Updating over Bluetooth works only next to the light"
+#define BLE_ONLY_TEXT "Updating over Bluetooth works only next to the light or through a gateway's Bluetooth relay"
 #define BAD_MANIFEST_TEXT "The update description is not valid. Please check for updates again"
 #define BAD_SIGNATURE_TEXT "The update's signature is not valid. Nothing was changed"
 #define BAD_IMAGE_TEXT "The update does not match its signature. Nothing was changed"

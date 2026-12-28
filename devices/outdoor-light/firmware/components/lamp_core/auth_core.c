@@ -2,8 +2,8 @@
 
 #include <string.h>
 
-#define SESS_BLOB_VERSION 1
-#define SESS_RECORD_LEN (AUTH_HASH_LEN + 1 + 8)
+#define SESS_BLOB_V1 1
+#define SESS_BLOB_V2 2
 
 bool auth_password_valid(const char *pw)
 {
@@ -155,66 +155,6 @@ bool auth_cookie_get(const char *header, const char *name, char *out, size_t out
     return false;
 }
 
-/* ---------------------------------------------------------------- lock */
-
-uint32_t auth_lock_remaining_s(const auth_lock_t *lock, int64_t now_ms)
-{
-    if (lock == NULL || now_ms >= lock->until_ms) {
-        return 0;
-    }
-    return (uint32_t)((lock->until_ms - now_ms + 999) / 1000);
-}
-
-uint32_t auth_lock_duration_s(uint16_t fails)
-{
-    if (fails <= AUTH_LOCK_FREE_FAILS) {
-        return 0;
-    }
-    uint32_t secs = AUTH_LOCK_BASE_S;
-    for (uint16_t i = AUTH_LOCK_FREE_FAILS + 1; i < fails && secs < AUTH_LOCK_MAX_S; i++) {
-        secs *= 2;
-    }
-    return secs > AUTH_LOCK_MAX_S ? AUTH_LOCK_MAX_S : secs;
-}
-
-uint32_t auth_lock_fail(auth_lock_t *lock, int64_t now_ms)
-{
-    if (lock == NULL) {
-        return 0;
-    }
-    if (lock->fails < UINT16_MAX) {
-        lock->fails++;
-    }
-    const uint32_t secs = auth_lock_duration_s(lock->fails);
-    if (secs > 0) {
-        lock->until_ms = now_ms + (int64_t)secs * 1000;
-    }
-    return secs;
-}
-
-uint32_t auth_lock_restore(auth_lock_t *lock, uint16_t fails, int64_t now_ms)
-{
-    if (lock == NULL) {
-        return 0;
-    }
-    const uint32_t secs = auth_lock_duration_s(fails);
-    if (secs == 0) {
-        auth_lock_reset(lock);
-        return 0;
-    }
-    lock->fails = fails;
-    lock->until_ms = now_ms + (int64_t)secs * 1000;
-    return secs;
-}
-
-void auth_lock_reset(auth_lock_t *lock)
-{
-    if (lock != NULL) {
-        lock->fails = 0;
-        lock->until_ms = 0;
-    }
-}
-
 /* ---------------------------------------------------------------- sessions */
 
 void auth_sess_init(auth_sess_table_t *t)
@@ -231,8 +171,8 @@ static void sess_remove_at(auth_sess_table_t *t, size_t i)
     memset(&t->items[t->count], 0, sizeof(t->items[0]));
 }
 
-bool auth_sess_add(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
-                   bool time_valid)
+static bool sess_add(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
+                     bool time_valid, const uint8_t *user, uint32_t user_gen)
 {
     if (t == NULL || token_hash == NULL || role > AUTH_ROLE_USER || t->count > AUTH_SESS_MAX) {
         return false;
@@ -241,10 +181,31 @@ bool auth_sess_add(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN]
         sess_remove_at(t, 0); /* oldest first */
     }
     auth_sess_t *s = &t->items[t->count++];
+    memset(s, 0, sizeof(*s));
     memcpy(s->token_hash, token_hash, AUTH_HASH_LEN);
     s->role = role;
     s->expires = time_valid ? now + AUTH_SESS_TTL_S : 0;
+    if (user != NULL) {
+        s->um = true;
+        memcpy(s->user, user, AUTH_USER_ID_LEN);
+        s->user_gen = user_gen;
+    }
     return true;
+}
+
+bool auth_sess_add(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
+                   bool time_valid)
+{
+    return sess_add(t, token_hash, role, now, time_valid, NULL, 0);
+}
+
+bool auth_sess_add_user(auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], uint8_t role, int64_t now,
+                        bool time_valid, const uint8_t user[AUTH_USER_ID_LEN], uint32_t user_gen)
+{
+    if (user == NULL) {
+        return false;
+    }
+    return sess_add(t, token_hash, role, now, time_valid, user, user_gen);
 }
 
 int auth_sess_find(const auth_sess_table_t *t, const uint8_t token_hash[AUTH_HASH_LEN], int64_t now,
@@ -325,12 +286,17 @@ size_t auth_sess_encode(const auth_sess_table_t *t, uint8_t *buf, size_t size)
     if (t == NULL || buf == NULL || t->count > AUTH_SESS_MAX) {
         return 0;
     }
-    const size_t len = 2 + (size_t)t->count * SESS_RECORD_LEN;
+    bool any_um = false;
+    for (size_t i = 0; i < t->count; i++) {
+        any_um = any_um || t->items[i].um;
+    }
+    const size_t rec_len = any_um ? AUTH_SESS_REC_V2_LEN : AUTH_SESS_REC_V1_LEN;
+    const size_t len = 2 + (size_t)t->count * rec_len;
     if (size < len) {
         return 0;
     }
     size_t o = 0;
-    buf[o++] = SESS_BLOB_VERSION;
+    buf[o++] = any_um ? SESS_BLOB_V2 : SESS_BLOB_V1;
     buf[o++] = t->count;
     for (size_t i = 0; i < t->count; i++) {
         const auth_sess_t *s = &t->items[i];
@@ -341,14 +307,27 @@ size_t auth_sess_encode(const auth_sess_table_t *t, uint8_t *buf, size_t size)
         for (int b = 0; b < 8; b++) {
             buf[o++] = (uint8_t)(e >> (8 * b));
         }
+        if (any_um) {
+            buf[o++] = s->um ? 1 : 0;
+            memcpy(buf + o, s->user, AUTH_USER_ID_LEN);
+            o += AUTH_USER_ID_LEN;
+            for (int b = 0; b < 4; b++) {
+                buf[o++] = (uint8_t)(s->user_gen >> (8 * b));
+            }
+        }
     }
     return o;
 }
 
 bool auth_sess_decode(const uint8_t *buf, size_t len, auth_sess_table_t *t)
 {
-    if (buf == NULL || t == NULL || len < 2 || buf[0] != SESS_BLOB_VERSION || buf[1] > AUTH_SESS_MAX ||
-        len != 2 + (size_t)buf[1] * SESS_RECORD_LEN) {
+    if (buf == NULL || t == NULL || len < 2 || (buf[0] != SESS_BLOB_V1 && buf[0] != SESS_BLOB_V2) ||
+        buf[1] > AUTH_SESS_MAX) {
+        return false;
+    }
+    const bool v2 = buf[0] == SESS_BLOB_V2;
+    const size_t rec_len = v2 ? AUTH_SESS_REC_V2_LEN : AUTH_SESS_REC_V1_LEN;
+    if (len != 2 + (size_t)buf[1] * rec_len) {
         return false;
     }
     auth_sess_table_t tmp;
@@ -369,6 +348,27 @@ bool auth_sess_decode(const uint8_t *buf, size_t len, auth_sess_table_t *t)
         s->expires = (int64_t)e;
         if (s->expires < 0) {
             return false;
+        }
+        if (v2) {
+            const uint8_t flag = buf[o++];
+            if (flag > 1) {
+                return false;
+            }
+            s->um = flag == 1;
+            memcpy(s->user, buf + o, AUTH_USER_ID_LEN);
+            o += AUTH_USER_ID_LEN;
+            uint32_t g = 0;
+            for (int b = 0; b < 4; b++) {
+                g |= (uint32_t)buf[o++] << (8 * b);
+            }
+            s->user_gen = g;
+            if (!s->um) {
+                /* a session without a user carries no user data */
+                static const uint8_t zero[AUTH_USER_ID_LEN] = { 0 };
+                if (s->user_gen != 0 || memcmp(s->user, zero, AUTH_USER_ID_LEN) != 0) {
+                    return false;
+                }
+            }
         }
     }
     tmp.count = buf[1];

@@ -1,6 +1,6 @@
-// IndexedDB upgrades to DB_VERSION 3 (lib/store.js) against a small in-memory IndexedDB: the saved lights survive,
+// IndexedDB upgrades to DB_VERSION 4 (lib/store.js) against a small in-memory IndexedDB: the saved lights survive,
 // gateways move to the store by id (old rows become legacy rows), a fresh install gets both stores; adoptGateway and
-// gatewaysToDrop merge duplicates.
+// gatewaysToDrop merge duplicates; version 3 rows survive the upgrade to 4 (account, pending_drop).
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -138,7 +138,7 @@ test("store: an upgrade from version 1 keeps the lights and adds the gateways by
   const store = await import("../lib/store.js?upgrade1");
   assert.deepEqual(await store.listLights(), [LIGHT]);
   assert.deepEqual(await store.listGateways(), []);
-  assert.equal(idb.dbs.get("outdoor-light-app").version, 3);
+  assert.equal(idb.dbs.get("outdoor-light-app").version, 4);
   assert.equal(idb.dbs.get("outdoor-light-app").stores.get("gateways").keyPath, "id");
 });
 
@@ -164,7 +164,7 @@ test("store: a fresh install gets both stores; put, list and delete gateways by 
   const store = await import("../lib/store.js?fresh");
   assert.deepEqual(await store.listLights(), []);
   assert.deepEqual(await store.listGateways(), []);
-  assert.deepEqual([...idb.dbs.get("outdoor-light-app").stores.keys()].sort(), ["gateways", "lights"]);
+  assert.deepEqual([...idb.dbs.get("outdoor-light-app").stores.keys()].sort(), ["account", "gateways", "lights", "pending_drop"]);
   await store.putGateway({ id: "001aff09a07b", ble_id: "ble-1", name: "Athena Gateway A07B", extra: "dropped" });
   assert.deepEqual(await store.listGateways(), [GW("001aff09a07b", "ble-1", "Athena Gateway A07B")]);
   assert.throws(() => store.putGateway({ ble_id: "ble-2", name: "x" }), TypeError);
@@ -238,4 +238,55 @@ test("store: a newer version in another tab closes this connection; the next cal
   assert.equal(idb.conns[0].closed, true, "closed, so the other tab's upgrade is not blocked");
   assert.deepEqual(await store.listLights(), [LIGHT], "a fresh connection serves the next call");
   assert.equal(idb.conns.length, 2);
+});
+
+test("store: an upgrade from version 3 keeps every light and gateway and adds account and pending_drop", async () => {
+  const idb = new FakeIndexedDB();
+  const gws = [GW("001aff09a07b", "ble-1", "Athena Gateway A07B"), GW("legacy:ble-c", "ble-c", "Athena Gateway 0C0C")];
+  idb.seed("outdoor-light-app", 3, { lights: { keyPath: "dev_id", rows: [LIGHT] }, gateways: { keyPath: "id", rows: gws } });
+  globalThis.indexedDB = idb;
+  const store = await import("../lib/store.js?upgrade3");
+  assert.deepEqual(await store.listLights(), [LIGHT]);
+  assert.deepEqual(byId(await store.listGateways()), byId(gws));
+  assert.equal(await store.getAccount(), undefined);
+  assert.deepEqual(await store.listPendingDrops(), []);
+  const db = idb.dbs.get("outdoor-light-app");
+  assert.equal(db.version, 4);
+  assert.equal(db.stores.get("account").keyPath, "id");
+  assert.equal(db.stores.get("pending_drop").keyPath, "dev_id");
+});
+
+test("store: account (one row, non-extractable key) and pending_drop", async () => {
+  const idb = new FakeIndexedDB();
+  globalThis.indexedDB = idb;
+  const store = await import("../lib/store.js?account");
+  const acc = {
+    token: "tok", user: { id: "b2b2b2b2b2b2b2b2", name: "B", role: "user", extra: 1 }, key: { extractable: false },
+    pk_phone: "pk", pk_um: "pkum", kid: "9abce8d1de545e47", dir: "d", seq: 5, password: "never stored",
+    devices: [{ dev: "3c84279a1f60", name: "Balcony", pk_d: "pkd", ble_id: "b1", fw: "r5-abcdef0", fw_app: true, x: 1 }, { dev: "", name: "bad", pk_d: "p" }],
+  };
+  await store.putAccount(acc);
+  const row = await store.getAccount();
+  assert.deepEqual(row, {
+    id: "me", token: "tok", user: { id: "b2b2b2b2b2b2b2b2", name: "B", role: "user" }, key: { extractable: false },
+    pk_phone: "pk", pk_um: "pkum", kid: "9abce8d1de545e47", dir: "d", seq: 5,
+    devices: [{ dev: "3c84279a1f60", name: "Balcony", pk_d: "pkd", ble_id: "b1", fw: "r5-abcdef0", fw_app: true }],
+  });
+  assert.ok(!("password" in row));
+  await store.putAccount({ ...acc, token: "tok2", dir: undefined, seq: -1 });
+  assert.equal((await store.getAccount()).token, "tok2");
+  assert.equal((await store.getAccount()).seq, 0);
+  assert.throws(() => store.putAccount({ ...acc, key: { extractable: true } }), TypeError);
+  assert.throws(() => store.putAccount({ ...acc, user: { id: "x", name: "y", role: "boss" } }), TypeError);
+  assert.throws(() => store.putAccount({ ...acc, token: "" }), TypeError);
+  await store.deleteAccount();
+  assert.equal(await store.getAccount(), undefined);
+
+  await store.putPendingDrop("3c84279a1f60");
+  await store.putPendingDrop("3c84279a1f60");
+  await store.putPendingDrop("aabbccddeeff");
+  assert.deepEqual((await store.listPendingDrops()).map((r) => r.dev_id).sort(), ["3c84279a1f60", "aabbccddeeff"]);
+  await store.deletePendingDrop("3c84279a1f60");
+  assert.deepEqual(await store.listPendingDrops(), [{ dev_id: "aabbccddeeff" }]);
+  assert.throws(() => store.putPendingDrop(""), TypeError);
 });

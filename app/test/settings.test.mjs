@@ -119,7 +119,7 @@ test("settings_schema.json is valid, under 3.5 KB, and every op exists with a fi
   assert.deepEqual(groups.flatMap((g) => g.items.map((i) => i.type + ":" + i.id)), [
     "info:wifi", "form:wifi_set", "action:wifi_forget",
     "info:device", "form:name_set",
-    "info:phones", "action:pair_open", "action:phones_forget", "action:admin_drop",
+    "info:phones", "action:pair_open", "action:phones_forget",
     "form:admin_pw",
     "info:user_pw", "form:user_pw_set", "action:user_pw_clear",
     "action:matrix",
@@ -129,14 +129,14 @@ test("settings_schema.json is valid, under 3.5 KB, and every op exists with a fi
   ]);
   // what changes the name, forgets phones or erases accounts asks first
   const items = Object.fromEntries(groups.flatMap((g) => g.items.map((i) => [i.id, i])));
-  for (const id of ["wifi_forget", "name_set", "phones_forget", "admin_drop", "user_pw_clear", "reset_accounts"]) {
+  for (const id of ["wifi_forget", "name_set", "phones_forget", "user_pw_clear", "reset_accounts"]) {
     assert.equal(typeof items[id].confirm, "string", id + " needs a confirm");
   }
   assert.match(items.phones_forget.confirm, /this phone too/);
   assert.match(items.phones_forget.confirm, /no admin until the next pairing/);
-  assert.match(items.reset_accounts.confirm, /unplug it and plug it in again, then pair/);
-  assert.equal(items.admin_drop.label, "Sign out as admin");
-  assert.equal(items.admin_drop.confirm, "Sign out as admin on this phone? You can become admin again with the admin password.");
+  assert.match(items.reset_accounts.confirm, /the user management\?/);
+  assert.match(items.reset_accounts.confirm, /restarts with pairing open: pair again/);
+  assert.equal(items.admin_drop, undefined, "signing out of the account replaces Sign out as admin (app README, Users)");
   // info ids are the settings event ids of the light (ops.h): wifi, phones, user_pw (device: no event, rename restarts)
   assert.deepEqual(groups.flatMap((g) => g.items.filter((i) => i.type === "info").map((i) => i.id)), ["wifi", "device", "phones", "user_pw"]);
   assert.equal(OPS["settings.schema"], "user");
@@ -441,38 +441,63 @@ test("forget reply: onForget gets the reply and wins over restart", async () => 
 test("every new op of the settings is admin only in the light's op table", () => {
   for (const op of ["device.get", "name.set", "auth.user_get", "auth.set_user", "auth.clear_user", "phones.get",
     "phones.forget_all", "matrix.test", "diag.get", "diag.log", "reset.accounts", "auth.drop",
-    "fw.status", "fw.fetch", "fw.begin", "fw.chunk", "fw.end", "fw.cancel"]) {
+    "fw.status", "fw.fetch", "fw.begin", "fw.chunk", "fw.end", "fw.cancel", "um.trust"]) {
     assert.equal(OPS[op], "admin", op);
   }
-  assert.equal(Object.keys(OPS).length, 35);
+  // the user management's plain ops: anyone may carry a directory; session.token and um.join check their own proofs
+  for (const op of ["session.token", "um.join", "um.directory"]) assert.equal(OPS[op], "none", op);
+  assert.equal(Object.keys(OPS).length, 39);
 });
 
-test("Sign out as admin: admin phones only, asks first, the user role reaches the app, last_admin is shown", async () => {
+test("no Sign out as admin any more: the app's sign-out sends auth.drop itself (pending_drop); Become admin stays", async () => {
   const user = mount("user", {});
-  assert.equal(user.box.control("admin_drop"), null, "a user phone has nothing to sign out of");
+  assert.equal(user.box.control("admin_drop"), null);
   assert.ok(user.box.control("elevate"));
+  const admin = mount("admin", { "phones.get": { text: "" } });
+  assert.equal(admin.box.control("admin_drop"), null);
+  assert.equal(OPS["auth.drop"], "admin", "the op stays for the app");
+});
 
-  const answers = { "phones.get": { text: "" }, "auth.drop": { role: "user", message: "This phone is a user phone now." } };
-  const no = mount("admin", answers, {}, false);
-  no.box.control("admin_drop").click();
-  await settle();
-  assert.deepEqual(no.doc.defaultView.asked, ["Sign out as admin on this phone? You can become admin again with the admin password."]);
-  assert.equal(no.light.calls.some((c) => c.op === "auth.drop"), false, "cancelled");
-  assert.deepEqual(no.events.roles, []);
+/* ---- the user management's cards of the app (lib/um.js, lib/gateway.js) */
 
-  const yes = mount("admin", answers);
-  yes.box.control("admin_drop").click();
-  await settle();
-  assert.deepEqual(yes.light.calls.filter((c) => c.op === "auth.drop"), [{ op: "auth.drop", args: {} }]);
-  assert.deepEqual(yes.events.roles, ["user"]);
+test("Account, Users and Set up users descriptions are valid; demoting and removing ask first; passwords twice", async () => {
+  const OLUI = load();
+  const { accountItems, usersSettings } = await import("../lib/um.js");
+  const { gatewaySettings, GATEWAY_SETTINGS } = await import("../lib/gateway.js");
+  const card = (items) => ({ settings: 1, groups: [{ id: "account", label: "Account", role: "admin", items }] });
+  const ids = (s) => OLUI.validateSettings(s).flatMap((g) => g.items.map((i) => i.id));
+  assert.deepEqual(ids(card(accountItems(null))), ["acct_info", "acct_sign_in"]);
+  const user = { user: { id: "b2b2b2b2b2b2b2b2", name: "B", role: "user" } };
+  assert.deepEqual(ids(card(accountItems(user))), ["acct_info", "acct_password", "acct_sign_out"]);
+  const admin = { user: { ...user.user, role: "admin" } };
+  const items = accountItems(admin);
+  assert.deepEqual(ids(card(items)), ["acct_info", "acct_password", "acct_users", "acct_sign_out"]);
+  assert.equal(items.find((i) => i.id === "acct_password").inputs[0].repeat, true);
+  assert.equal(typeof items.find((i) => i.id === "acct_sign_out").confirm, "string");
 
-  const msg = "Set an admin password first, so you can become admin again.";
-  const last = mount("admin", { "phones.get": { text: "" }, "auth.drop": Object.assign(new Error(msg), { code: "last_admin" }) });
-  last.box.control("admin_drop").click();
-  await settle();
-  const btn = last.box.control("admin_drop");
-  const m = btn.parentNode.children[btn.parentNode.children.indexOf(btn) + 1]; // the action's own message
-  assert.equal(m.className, "msg err");
-  assert.equal(m.textContent, msg);
-  assert.deepEqual(last.events.roles, []);
+  const users = [
+    { id: "a1a1a1a1a1a1a1a1", name: "Anna <b>", role: "admin" },
+    { id: "b2b2b2b2b2b2b2b2", name: "Ben", role: "user" },
+  ];
+  const us = usersSettings(users, "b2b2b2b2b2b2b2b2");
+  const groups = OLUI.validateSettings(us);
+  assert.deepEqual(groups.map((g) => g.label), ["Anna <b> · admin", "Ben · user (you)", "Add a user"]);
+  const all = Object.fromEntries(groups.flatMap((g) => g.items.map((i) => [i.id, i])));
+  assert.equal(all["u0-role"].label, "Make user");
+  assert.match(all["u0-role"].confirm, /Make Anna <b> a user\?/);
+  assert.equal(all["u1-role"].label, "Make admin");
+  assert.equal(all["u1-role"].confirm, undefined, "promoting asks nothing");
+  assert.match(all["u1-remove"].confirm, /^Remove Ben\?/);
+  assert.equal(all["u0-password"].inputs[0].repeat, true);
+  assert.equal(all["u-add-form"].op, "users.add");
+  assert.deepEqual(all["u-add-form"].inputs.map((f) => f.name), ["name", "password", "role"]);
+
+  // eight users still make a valid card (ids stay short)
+  const eight = Array.from({ length: 8 }, (_, i) => ({ id: String(i).repeat(16), name: "U" + i, role: i ? "user" : "admin" }));
+  assert.equal(OLUI.validateSettings(usersSettings(eight, "x")).length, 9);
+
+  assert.equal(gatewaySettings(false), GATEWAY_SETTINGS);
+  assert.deepEqual(OLUI.validateSettings(gatewaySettings(true)).map((g) => g.id), ["gw_wifi", "gw_um", "gw_this"]);
+  const setup = OLUI.validateSettings(gatewaySettings(true))[1].items.find((i) => i.id === "gw_um_setup");
+  assert.deepEqual(setup.inputs.map((f) => [f.name, f.kind, !!f.repeat]), [["name", "text", false], ["password", "password", true]]);
 });

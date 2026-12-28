@@ -1,7 +1,7 @@
 /*
  * Wi-Fi from the app (see ../../README.md "Wi-Fi from the app" and "Setup window"): the ops gateway.wifi.scan, .set
- * and .forget, the Wi-Fi and setup fields of gateway.hello, and the ephemeral P-256 key of each Bluetooth connection
- * that opens the password box.
+ * and .forget, the setup window gate (also for um.setup), the Wi-Fi and setup fields of gateway.hello, and the
+ * ephemeral P-256 key of each Bluetooth connection that opens the password box.
  *
  * All functions run in the up task of the slot (route.c). The key of a slot is only ever touched by that task, so it
  * needs no lock.
@@ -43,6 +43,11 @@ cJSON *gw_setup_set(int slot, uint32_t gen, const cJSON *args, gw_setup_apply_t 
 
 /** gateway.wifi.forget: {message} and apply filled, or NULL with err set. */
 cJSON *gw_setup_forget(int slot, uint32_t gen, gw_setup_apply_t *apply, gw_setup_err_t *err);
+
+/** The setup window (no Wi-Fi saved, or within 10 minutes after a power-on) and the phone's RSSI (-75 dBm or better on
+ *  (slot, gen), unknown counts as too far): for gateway.wifi.set, .forget and um.setup. false with err set ("locked"
+ *  with locked_message, or "too_far"). */
+bool gw_setup_gate(int slot, uint32_t gen, const char *locked_message, gw_setup_err_t *err);
 
 /** Run a pending set or forget, then wipe apply. */
 void gw_setup_apply(gw_setup_apply_t *apply);

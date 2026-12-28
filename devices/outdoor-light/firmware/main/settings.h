@@ -12,6 +12,10 @@
  *                                   erased by both resets
  *   phones list                     paired phones of the app (lamp_phone.h blob: id, key, role; at most 8),
  *                                   written on pairing, elevation and "forget all"; erased by both resets
+ *   sys  pair_boot                  1: open the pairing window at the next start (set by "reset accounts", cleared
+ *                                   by pair_init())
+ *   um   pk, sd, kdir, dir, floor   the user management (trust.h): pk_um, the identity key S_d, K_dir, the newest
+ *                                   directory and the time floor (u32); erased by both resets
  * BLE itself stores nothing (no bonding); the pairing window lives in RAM only.
  * The Wi-Fi driver keeps its own data in NVS as well; it is not relied on (it did not persist in setup).
  */
@@ -43,6 +47,13 @@ extern "C" {
 #define SETTINGS_KEY_LIGHT "state"
 #define SETTINGS_NS_PHONES "phones"
 #define SETTINGS_KEY_PHONES "list"
+#define SETTINGS_KEY_PAIR_BOOT "pair_boot"
+#define SETTINGS_NS_UM "um"
+#define SETTINGS_KEY_UM_PK "pk"
+#define SETTINGS_KEY_UM_SD "sd"
+#define SETTINGS_KEY_UM_KDIR "kdir"
+#define SETTINGS_KEY_UM_DIR "dir"
+#define SETTINGS_KEY_UM_FLOOR "floor"
 
 /** nvs_flash_init(), erasing NVS if its format is outdated. */
 esp_err_t settings_init(void);
@@ -53,12 +64,13 @@ esp_err_t settings_init(void);
  */
 bool settings_power_cycle_check(void);
 
-/** Factory reset: erase the whole NVS (Wi-Fi, passwords, sessions, name, certificate, saved light, phones) and init it
+/** Factory reset: erase the whole NVS (Wi-Fi, passwords, sessions, name, certificate, saved light, phones, the user
+ * management) and init it
  * again. */
 esp_err_t settings_factory_reset(void);
 
-/** Erase the namespaces hub, dev, light and phones (passwords, sessions, name, certificate, saved light, paired
- * phones). Wi-Fi stays. */
+/** Erase the namespaces hub, dev, light, phones and um (passwords, sessions, name, certificate, saved light, paired
+ * phones, the user management) and set sys/pair_boot, so the next start opens the pairing window. Wi-Fi stays. */
 esp_err_t settings_reset_accounts(void);
 
 /** Erase the saved Wi-Fi credentials (namespace wlan). */
@@ -85,6 +97,15 @@ esp_err_t settings_get_u16(const char *ns, const char *key, uint16_t *out);
 
 /** Write a u16 and commit. */
 esp_err_t settings_set_u16(const char *ns, const char *key, uint16_t value);
+
+/** Read a u32. @return ESP_ERR_NVS_NOT_FOUND if missing */
+esp_err_t settings_get_u32(const char *ns, const char *key, uint32_t *out);
+
+/** Write a u32 and commit. */
+esp_err_t settings_set_u32(const char *ns, const char *key, uint32_t value);
+
+/** Erase one key and commit (missing: ESP_OK). */
+esp_err_t settings_erase_key(const char *ns, const char *key);
 
 #ifdef __cplusplus
 }

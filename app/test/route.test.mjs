@@ -486,3 +486,42 @@ test("lanFresh: a light near the gateway counts 190 s, longer than the gateway k
   const old = { at: AT, near: [{ dev: "d1", name: "Alpha", age: 155 }] };
   assert.deepEqual(homeList([L("d1", "Alpha", "b1")], old, () => null, { watching: true, now: AT + 10000 }).map((r) => r.reach), ["near"]);
 });
+
+test("routeThrough: via and auth go into gateway.route; overGateway is set; routeVia reads the reply", async () => {
+  const { routeVia } = await import("../lib/route.js");
+  const calls = [];
+  const client = {
+    gatewayHello: async () => ({ proto: 1, mtu: 247, id: "001aff09a07b" }),
+    gatewayRequest: async (op, args) => { calls.push([op, args]); return { dev: args.dev, name: "Balcony", via: "ble" }; },
+  };
+  const { hello, route } = await routeThrough(client, "abc", () => true, { via: "ble", auth: async (h) => ({ token: "t", mac: h.id }) });
+  assert.equal(hello.id, "001aff09a07b");
+  assert.deepEqual(calls, [["gateway.route", { dev: "abc", via: "ble", auth: { token: "t", mac: "001aff09a07b" } }]]);
+  assert.equal(client.overGateway, true);
+  assert.equal(routeVia(route), "ble");
+  assert.equal(routeVia({ dev: "abc" }), "lan");
+  assert.equal(routeVia(null), "lan");
+  const plain = { gatewayHello: client.gatewayHello, gatewayRequest: async (op, args) => { calls.push([op, args]); return {}; } };
+  await routeThrough(plain, "abc");
+  assert.deepEqual(calls.at(-1), ["gateway.route", { dev: "abc" }]);
+});
+
+test("Router: a light without a Bluetooth id (device list) is never looked up directly; the relay is reported", async () => {
+  const finds = [];
+  const gw = { id: "g1", ble_id: "gb1", name: "G" };
+  const fakeClient = {
+    gatewayHello: async () => ({ proto: 1, mtu: 247 }),
+    gatewayRequest: async () => ({ dev: "abc", name: "L", via: "ble" }),
+    disconnect() {},
+  };
+  const r = new Router({
+    find: async (id) => { finds.push(id); return id === "gb1" ? { device: { id }, cached: true } : null; },
+    waitForAdvertisement: async () => null,
+    connect: async () => fakeClient,
+  });
+  const out = await r.open({ dev_id: "abc", ble_id: "", name: "L" }, [gw]);
+  assert.equal(out.client, fakeClient);
+  assert.equal(out.via, gw);
+  assert.equal(out.relay, true);
+  assert.ok(!finds.includes(""), "no lookup without a Bluetooth id");
+});

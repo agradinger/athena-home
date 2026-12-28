@@ -312,6 +312,9 @@ static esp_err_t setup_admin_post(httpd_req_t *req)
     case AUTH_ERR_EXISTS:
         err = web_send_error(req, WEB_HTTP_409, "The admin password is already set. Please log in");
         break;
+    case AUTH_ERR_UM_MANAGED:
+        err = web_send_error(req, WEB_HTTP_409, "Users are managed in the Athena Home app");
+        break;
     case AUTH_ERR_EXPIRED: {
         const auth_setup_t st = auth_setup_state();
         cJSON *e = cJSON_CreateObject();
@@ -416,7 +419,11 @@ static esp_err_t passwords_post(httpd_req_t *req)
 
     if (is_user && cJSON_IsTrue(clear) && pw == NULL) {
         delete_secret_json(root);
-        if (auth_clear_user() != AUTH_OK) {
+        const auth_result_t cleared = auth_clear_user();
+        if (cleared == AUTH_ERR_UM_MANAGED) {
+            return web_send_error(req, WEB_HTTP_409, "Users are managed in the Athena Home app");
+        }
+        if (cleared != AUTH_OK) {
             return web_send_error(req, HTTPD_500, "Saving failed. Please try again");
         }
         return web_send_ok(req, HTTPD_200, "User password removed");
@@ -449,6 +456,9 @@ static esp_err_t passwords_post(httpd_req_t *req)
         break;
     case AUTH_ERR_SAME:
         err = web_send_error(req, HTTPD_400, "Admin and user password must be different");
+        break;
+    case AUTH_ERR_UM_MANAGED:
+        err = web_send_error(req, WEB_HTTP_409, "Users are managed in the Athena Home app");
         break;
     default:
         err = web_send_error(req, HTTPD_500, "Saving failed. Please try again");

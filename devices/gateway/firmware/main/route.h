@@ -44,3 +44,10 @@ void gw_route_ble_seen(const uint8_t addr_msb[6], int8_t rssi);
 /** A scan response with a name (len bytes, not terminated) from a public address, most significant byte first; renames
  *  a light heard over Bluetooth. NimBLE host task; never blocks. */
 void gw_route_ble_name(const uint8_t addr_msb[6], const char *name, size_t len);
+
+/** A complete message from the gateway's own connection to a light (relay or directory push); copied. NimBLE host
+ *  task; never blocks. */
+void gw_route_light_msg(uint32_t tag, const uint8_t *msg, size_t len);
+
+/** The gateway's own connection to a light ended. NimBLE host task; never blocks. */
+void gw_route_light_down(uint32_t tag);

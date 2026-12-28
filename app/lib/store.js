@@ -5,11 +5,19 @@
 // Bluetooth address), so a new browser permission (a new ble_id) never adds a second entry. A gateway holds no keys,
 // it is only a route to a light. Rows of version 2 ({ble_id, name}) become { id: "legacy:" + ble_id, ... } and are
 // merged with the real one at the gateway's first gateway.hello (adoptGateway).
+// DB_VERSION 4 adds the user management account (one row, id "me"): { id, token, user {id, name, role}, key
+// (the account's static ECDH key, a non-extractable CryptoKey), pk_phone (base64url), pk_um (the pinned key,
+// base64url), kid, dir (the newest directory, opaque), seq, devices [{dev, name, pk_d, ble_id?, fw?, fw_app?}] (the
+// device list of the user management, with what the app learnt of each light) } and pending_drop: { dev_id } of lights still to get
+// auth.drop after a sign-out. Every version-3 row stays.
 
 const DB_NAME = "outdoor-light-app";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE = "lights";
 const GATEWAYS = "gateways";
+const ACCOUNT = "account";
+const PENDING_DROP = "pending_drop";
+const ME = "me";
 export const LEGACY = "legacy:";
 
 const isLegacy = (id) => typeof id === "string" && id.startsWith(LEGACY);
@@ -18,8 +26,11 @@ let dbPromise = null;
 
 // Version 1 had only "lights", version 2 "gateways" by ble_id: the upgrade keeps the lights and turns each old
 // gateway row into a legacy row of the new store (in the upgrade transaction, so nothing is lost on a failure).
+// Version 4 only adds the account and pending_drop stores.
 function upgrade(db, tx, oldVersion) {
   if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: "dev_id" });
+  if (!db.objectStoreNames.contains(ACCOUNT)) db.createObjectStore(ACCOUNT, { keyPath: "id" });
+  if (!db.objectStoreNames.contains(PENDING_DROP)) db.createObjectStore(PENDING_DROP, { keyPath: "dev_id" });
   if (oldVersion >= 3 && db.objectStoreNames.contains(GATEWAYS)) return;
   if (!db.objectStoreNames.contains(GATEWAYS)) {
     db.createObjectStore(GATEWAYS, { keyPath: "id" });
@@ -149,4 +160,49 @@ export function gatewaysToDrop(rows, foundBleIds = []) {
     for (const r of sorted) if (r !== keep) drop.push(r.id);
   }
   return drop;
+}
+
+// The account of this phone, or undefined (signed out).
+export const getAccount = () => run("readonly", (s) => s.get(ME), ACCOUNT);
+export const deleteAccount = () => run("readwrite", (s) => s.delete(ME), ACCOUNT);
+
+export function putAccount(account) {
+  for (const k of ["token", "pk_phone", "pk_um", "kid"]) {
+    if (!account || typeof account[k] !== "string" || !account[k]) throw new TypeError("account." + k + " missing");
+  }
+  const u = account.user;
+  if (!u || typeof u.id !== "string" || typeof u.name !== "string" || (u.role !== "admin" && u.role !== "user")) {
+    throw new TypeError("account.user missing");
+  }
+  if (!account.key || account.key.extractable !== false) throw new TypeError("account.key must be a non-extractable CryptoKey");
+  const row = {
+    id: ME,
+    token: account.token,
+    user: { id: u.id, name: u.name, role: u.role },
+    key: account.key,
+    pk_phone: account.pk_phone,
+    pk_um: account.pk_um,
+    kid: account.kid,
+    dir: typeof account.dir === "string" ? account.dir : "",
+    seq: Number.isInteger(account.seq) && account.seq >= 0 ? account.seq : 0,
+    devices: (Array.isArray(account.devices) ? account.devices : [])
+      .filter((d) => d && typeof d.dev === "string" && d.dev && typeof d.name === "string" && typeof d.pk_d === "string")
+      .map((d) => {
+        const o = { dev: d.dev, name: d.name, pk_d: d.pk_d };
+        if (typeof d.ble_id === "string" && d.ble_id) o.ble_id = d.ble_id;
+        if (typeof d.fw === "string") o.fw = d.fw;
+        if (typeof d.fw_app === "boolean") o.fw_app = d.fw_app;
+        return o;
+      }),
+  };
+  return run("readwrite", (s) => s.put(row), ACCOUNT);
+}
+
+// Lights still to get auth.drop (a sign-out while they were not connected).
+export const listPendingDrops = () => run("readonly", (s) => s.getAll(), PENDING_DROP);
+export const deletePendingDrop = (devId) => run("readwrite", (s) => s.delete(devId), PENDING_DROP);
+
+export function putPendingDrop(devId) {
+  if (typeof devId !== "string" || !devId) throw new TypeError("dev_id missing");
+  return run("readwrite", (s) => s.put({ dev_id: devId }), PENDING_DROP);
 }

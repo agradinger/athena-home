@@ -1,12 +1,16 @@
 #include "console.h"
 
+#include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
 #include "esp_console.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
+#include "um.h"
 #include "wifi.h"
 
 static const char *TAG = "console";
@@ -125,12 +129,62 @@ static int cmd_wifi_forget(int argc, char **argv)
     return 0;
 }
 
+static int cmd_um_status(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    gw_um_status_print(); /* counts and the kid only, never a key, verifier, token or the directory */
+    return 0;
+}
+
+static int cmd_um_reset(int argc, char **argv)
+{
+    if (argc != 2 || strcmp(argv[1], "yes") != 0) {
+        printf("um_reset yes erases the user management of this gateway (signing key, directory key, users, devices,\n"
+               "certificates, directory, failure lock), keeping its identity key. Every trusted light then needs\n"
+               "reset.accounts or a factory reset. Nothing was erased.\n");
+        return argc == 1 ? 0 : 1;
+    }
+    const esp_err_t err = gw_um_reset();
+    if (err != ESP_OK) {
+        printf("Erase failed: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("User management erased.\n");
+    return 0;
+}
+
+static int cmd_um_bench(int argc, char **argv)
+{
+    uint32_t iter = CONFIG_ATHENA_GW_UM_ITER;
+    if (argc == 2) {
+        char *end = NULL;
+        const unsigned long v = strtoul(argv[1], &end, 10);
+        if (end == argv[1] || *end != '\0' || v < 1 || v > 1000000) {
+            printf("Usage: um_bench [iter]   (1 to 1000000, default %d)\n", CONFIG_ATHENA_GW_UM_ITER);
+            return 1;
+        }
+        iter = (uint32_t)v;
+    } else if (argc > 2) {
+        printf("Usage: um_bench [iter]\n");
+        return 1;
+    }
+    uint32_t ms = 0;
+    const esp_err_t err = gw_um_bench(iter, &ms);
+    if (err != ESP_OK) {
+        printf("Bench failed: %s\n", err == ESP_ERR_INVALID_STATE ? "a PBKDF2 runs, try again" : esp_err_to_name(err));
+        return 1;
+    }
+    printf("PBKDF2-HMAC-SHA256, %" PRIu32 " iterations: %" PRIu32 " ms\n", iter, ms);
+    return 0;
+}
+
 esp_err_t gw_console_start(void)
 {
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     cfg.prompt = "gateway>";
-    cfg.task_stack_size = 6144; /* NVS writes and Wi-Fi calls */
+    cfg.task_stack_size = 6144; /* NVS writes, Wi-Fi calls and PBKDF2 (um_bench) */
     esp_console_dev_uart_config_t uart = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_console_new_repl_uart(&uart, &cfg, &repl), TAG, "repl");
 
@@ -151,6 +205,23 @@ esp_err_t gw_console_start(void)
             .command = "wifi_forget",
             .help = "Disconnect and erase the saved Wi-Fi network.",
             .func = cmd_wifi_forget,
+        },
+        {
+            .command = "um_status",
+            .help = "Show the user management without any secret: none or authority, kid, seq, counts, clock, lock.",
+            .func = cmd_um_status,
+        },
+        {
+            .command = "um_reset",
+            .help = "Erase the user management of this gateway (keeps the identity key). Needs: um_reset yes",
+            .hint = "yes",
+            .func = cmd_um_reset,
+        },
+        {
+            .command = "um_bench",
+            .help = "Time one PBKDF2 with iter iterations (default: ATHENA_GW_UM_ITER); prints only the time.",
+            .hint = "[iter]",
+            .func = cmd_um_bench,
         },
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {

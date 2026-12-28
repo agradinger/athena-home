@@ -1,5 +1,7 @@
 #include "lamp_cmd_ops.h"
 
+#include "olp_json.h"
+
 #include <string.h>
 
 static const cmd_op_t s_ops[] = {
@@ -9,6 +11,9 @@ static const cmd_op_t s_ops[] = {
     { "pair.nonce", CMD_ROLE_NONE, false },
     { "pair.confirm", CMD_ROLE_NONE, false },
     { "pair.cancel", CMD_ROLE_NONE, false },
+    { "session.token", CMD_ROLE_NONE, false },
+    { "um.join", CMD_ROLE_NONE, false },
+    { "um.directory", CMD_ROLE_NONE, false },
     { "schema.get", CMD_ROLE_USER, true },
     { "state.get", CMD_ROLE_USER, true },
     { "state.set", CMD_ROLE_USER, true },
@@ -38,6 +43,7 @@ static const cmd_op_t s_ops[] = {
     { "fw.chunk", CMD_ROLE_ADMIN, true },
     { "fw.end", CMD_ROLE_ADMIN, true },
     { "fw.cancel", CMD_ROLE_ADMIN, true },
+    { "um.trust", CMD_ROLE_ADMIN, true },
 };
 
 size_t cmd_op_count(void)
@@ -125,31 +131,5 @@ bool cmd_counter_commit(cmd_counter_t *c, uint64_t rx)
 
 bool cmd_json_depth_ok(const char *text, size_t len, int max_depth)
 {
-    if (text == NULL) {
-        return false;
-    }
-    int depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    for (size_t i = 0; i < len; i++) {
-        const char ch = text[i];
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_string = false;
-            }
-        } else if (ch == '"') {
-            in_string = true;
-        } else if (ch == '{' || ch == '[') {
-            if (++depth > max_depth) {
-                return false;
-            }
-        } else if ((ch == '}' || ch == ']') && depth > 0) {
-            depth--;
-        }
-    }
-    return true;
+    return olp_json_depth_ok(text, len, max_depth); /* the gateway's pairing gate reads with the same check */
 }

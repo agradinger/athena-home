@@ -121,7 +121,8 @@ TEST_CASE("sessions: NVS encoding round trip and rejects", "[auth]")
     }
     uint8_t buf[AUTH_SESS_BLOB_MAX];
     const size_t len = auth_sess_encode(&t, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_size_t(AUTH_SESS_BLOB_MAX, len);
+    TEST_ASSERT_EQUAL_size_t(2 + AUTH_SESS_MAX * AUTH_SESS_REC_V1_LEN, len); /* version 1: no user management login */
+    TEST_ASSERT_EQUAL_UINT8(1, buf[0]);
     TEST_ASSERT_TRUE(auth_sess_decode(buf, len, &back));
     TEST_ASSERT_EQUAL_UINT8(t.count, back.count);
     for (uint8_t i = 0; i < t.count; i++) {
@@ -137,8 +138,8 @@ TEST_CASE("sessions: NVS encoding round trip and rejects", "[auth]")
 
     TEST_ASSERT_EQUAL_size_t(0, auth_sess_encode(&t, buf, 1)); /* too small */
     TEST_ASSERT_FALSE(auth_sess_decode(buf, len, &back)); /* length does not match count 0 */
-    buf[0] = 2;
-    TEST_ASSERT_FALSE(auth_sess_decode(buf, 2, &back)); /* unknown version */
+    buf[0] = 3;
+    TEST_ASSERT_FALSE(auth_sess_decode(buf, 2, &back)); /* unknown version (1 and 2 are known) */
 
     auth_sess_init(&t);
     fill_hash(h, 9);

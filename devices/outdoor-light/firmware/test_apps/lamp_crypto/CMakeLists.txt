@@ -4,7 +4,8 @@
 # Run it only on a spare XIAO ESP32-S3. Writes nothing to NVS itself.
 cmake_minimum_required(VERSION 3.22)
 
-set(EXTRA_COMPONENT_DIRS "../../components")
+# shared/components: lamp_core needs olp_frame, pw_lock and um_format
+set(EXTRA_COMPONENT_DIRS "../../components" "../../../../../shared/components")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)

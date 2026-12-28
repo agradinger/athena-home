@@ -107,6 +107,13 @@ const noteEvent = (device) => (e) => {
   noteRssi(device.id, e && e.rssi);
 };
 
+// The RSSI of this device's advertisement noted at or after since (ms), else null: "measured just now", e.g. after a
+// waitForAdvertisement started at since (an event without rssi leaves only older values, which do not count).
+export function rssiSince(bleId, since) {
+  const s = bleId ? signals.get(bleId) : null;
+  return s && s.at >= since ? s.rssi : null;
+}
+
 // True once any advertisement came in this page session. Until then a missing RSSI says nothing: the browser may
 // not watch at all (no watchAdvertisements), or deliver nothing (Android, scan permission).
 export function watchingWorks() {

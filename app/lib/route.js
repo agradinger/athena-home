@@ -100,14 +100,27 @@ const cancelled = () => Object.assign(new Error("cancelled"), { code: "cancelled
 const isCancel = (e) => !!e && e.code === "cancelled";
 
 // gateway.hello (sets the packet size), then gateway.route to the light with id devId. Throws the gateway's error
-// (no_wifi, not_found, light_old, unreachable, busy, bad_request) as a LightError, and "cancelled" when
-// isCurrent() turns false between the two (the user left: no route is asked for).
-export async function routeThrough(client, devId, isCurrent = () => true) {
+// (no_wifi, not_found, light_old, unreachable, busy, too_far, pair_forbidden, bad_token, bad_request, ...) as a
+// LightError, and "cancelled" when isCurrent() turns false between the two (the user left: no route is asked for).
+// opts.via: "lan" or "ble" (default: the gateway picks Wi-Fi first, then its relay); opts.auth(hello): resolves with
+// {token, mac} for a route that may pair (lib/um.js routeAuth; it asks for its nonce on the same client). The route
+// reply {dev, name, via} tells "lan" or "ble"; from here on the light's hello.mtu is ignored.
+export async function routeThrough(client, devId, isCurrent = () => true, opts = {}) {
   const hello = await client.gatewayHello();
   if (!isCurrent()) throw cancelled();
-  const route = await client.gatewayRequest("gateway.route", { dev: devId });
+  const args = { dev: devId };
+  if (opts.via) args.via = opts.via;
+  if (opts.auth) {
+    args.auth = await opts.auth(hello);
+    if (!isCurrent()) throw cancelled();
+  }
+  client.overGateway = true;
+  const route = await client.gatewayRequest("gateway.route", args);
   return { hello, route };
 }
+
+// "lan" or "ble" from a gateway.route reply (an older gateway answers without via: its Wi-Fi).
+export const routeVia = (route) => (route && route.via === "ble" ? "ble" : "lan");
 
 export class Router {
   // find(bleId) -> {device, cached} | null; waitForAdvertisement(device, ms) -> true | false | null;
@@ -130,7 +143,8 @@ export class Router {
     for (const [dev, id] of [...this.memory]) if (id === gatewayId) this.memory.delete(dev);
   }
 
-  // Returns { client, via } (via: null for direct, else the gateway), or { client: null, error } when nothing
+  // Returns { client, via } (via: null for direct, else the gateway; then also relay: true over the gateway's
+  // Bluetooth, and gatewayHello), or { client: null, error } when nothing
   // worked (error: the last gateway's error, if any), or { client: null, cancelled: true } once isCurrent() is false.
   async open(light, gateways = [], isCurrent = () => true) {
     if (!gateways.length) {
@@ -184,7 +198,7 @@ export class Router {
   // seen in that wait defers the try ({deferred: true}). "now": the signal is good, connect at once. "short": a weak
   // signal, connect at once with the short timeout.
   async direct(light, haveGateways, isCurrent, mode) {
-    const found = await this.find(light.ble_id);
+    const found = light.ble_id ? await this.find(light.ble_id) : null; // a light of the device list: no Bluetooth id yet
     if (!isCurrent()) return { client: null, cancelled: true };
     if (!found) return { client: null };
     if (mode !== "wait") return this.connectDirect(found, light, isCurrent, mode === "short" ? { connectTimeoutMs: SHORT_CONNECT_MS } : undefined);
@@ -234,8 +248,9 @@ export class Router {
     } catch (e) {
       return isCancel(e) ? { client: null, cancelled: true } : { client: null, error: e };
     }
+    let r;
     try {
-      await routeThrough(c, light.dev_id, isCurrent);
+      r = await routeThrough(c, light.dev_id, isCurrent);
     } catch (e) {
       c.disconnect();
       return isCurrent() ? { client: null, error: e } : { client: null, cancelled: true };
@@ -245,6 +260,6 @@ export class Router {
       return { client: null, cancelled: true };
     }
     this.remember(light.dev_id, gateway.id);
-    return { client: c, via: gateway };
+    return { client: c, via: gateway, relay: routeVia(r.route) === "ble", gatewayHello: r.hello };
   }
 }

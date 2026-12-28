@@ -9,16 +9,17 @@ CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
 # No mirror on the native USB port: the console echo of a typed password would show there too
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
-# Bluetooth LE for the app: NimBLE peripheral, plus observer for the brief scans for lights (background search), no
-# BLE bonding (the app and the light do their own pairing and encryption), nothing BLE related in NVS, host memory in
-# internal RAM
+# Bluetooth LE for the app: NimBLE peripheral, plus observer for the brief scans for lights (background search) and
+# central for the relay and the directory push (2 phones and 1 light), no BLE bonding (the app and the light do their
+# own pairing and encryption), nothing BLE related in NVS, host memory in internal RAM
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
-# CONFIG_BT_NIMBLE_ROLE_CENTRAL is not set
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_GATT_CLIENT=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
 # CONFIG_BT_NIMBLE_SECURITY_ENABLE is not set
 # CONFIG_BT_NIMBLE_NVS_PERSIST is not set
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517
@@ -33,3 +34,6 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 CONFIG_LWIP_LOCAL_HOSTNAME="athena-gateway"
 # Control messages are small flat JSON objects
 CONFIG_CJSON_NESTING_LIMIT=8
+# The clock for the user management: SNTP (pool.ntp.org and the NTP server the router names over DHCP)
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+CONFIG_LWIP_DHCP_GET_NTP_SRV=y

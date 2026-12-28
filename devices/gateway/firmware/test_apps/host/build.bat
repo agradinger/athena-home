@@ -1,11 +1,12 @@
 @echo off
-rem Host tests for components/gw_core with MSVC: builds every gw_core/*.c and every test_apps/host/test_*.c, then
-rem runs them. The Unity shim and runner are the light's (devices/outdoor-light/firmware/test_apps/host).
+rem Host tests for components/gw_core with MSVC: builds every gw_core/*.c, every shared/components/um_format/*.c and
+rem every test_apps/host/test_*.c, then runs them. The Unity shim and runner are the light's (devices/outdoor-light/firmware/test_apps/host).
 rem Exit code 0 = all tests passed.
 setlocal
 set HERE=%~dp0
 for %%i in ("%HERE%..\..") do set FW=%%~fi
 for %%i in ("%FW%\..\..\outdoor-light\firmware\test_apps\host") do set LH=%%~fi
+for %%i in ("%FW%\..\..\..\shared\components\um_format") do set UF=%%~fi
 set OUT=%HERE%build
 set U=%IDF_PATH%\components\unity\unity\src
 if "%IDF_PATH%"=="" set U=C:\esp\v6.0.1\esp-idf\components\unity\unity\src
@@ -17,12 +18,12 @@ where cl >nul 2>nul || call "%VCVARS%" >nul || (echo MSVC not found & exit /b 1)
 if not exist "%OUT%" mkdir "%OUT%"
 del /q "%OUT%\*.obj" 2>nul
 
-for %%f in ("%FW%\components\gw_core\*.c") do (
-    cl /nologo /W4 /WX /std:c11 /c /I"%FW%\components\gw_core\include" /Fo"%OUT%\\" "%%f" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
+for %%f in ("%FW%\components\gw_core\*.c" "%UF%\*.c") do (
+    cl /nologo /W4 /WX /std:c11 /c /I"%FW%\components\gw_core\include" /I"%UF%\include" /Fo"%OUT%\\" "%%f" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
 )
 cl /nologo /W3 /c /I"%U%" /Fo"%OUT%\\" "%U%\unity.c" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
 for %%f in ("%HERE%test_*.c") do (
-    cl /nologo /W3 /std:c++20 /EHsc /TP /c /I"%LH%" /I"%U%" /I"%FW%\components\gw_core\include" /FIhost_unity.h /Fo"%OUT%\test_%%~nf.obj" "%%f" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
+    cl /nologo /W3 /std:c++20 /EHsc /TP /c /I"%LH%" /I"%U%" /I"%FW%\components\gw_core\include" /I"%UF%\include" /FIhost_unity.h /Fo"%OUT%\test_%%~nf.obj" "%%f" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
 )
 cl /nologo /W3 /std:c++20 /EHsc /c /I"%LH%" /I"%U%" /Fo"%OUT%\\" "%LH%\host_runner.cpp" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
 link /nologo /OUT:"%OUT%\host_tests.exe" "%OUT%\*.obj" >"%OUT%\cl.log" || (type "%OUT%\cl.log" & exit /b 1)
